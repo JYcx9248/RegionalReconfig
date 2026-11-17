@@ -30,9 +30,9 @@
 
 namespace rtier {
 
-// Connections to other data nodes, and to the nodes of the Remote baseline's raw-vector tier, for
-// RAW_GET. Idle connections are kept per address; a request takes one, or opens one, for its
-// duration. Thread-safe.
+// Connections to other data nodes, for RAW_GET (and RAW_BITMAP, for lazy-balanced), and to the
+// nodes of the Remote baseline's raw-vector tier, for RAW_GET. Idle connections are kept per
+// address; a request takes one, or opens one, for its duration. Thread-safe.
 class PeerPool {
  public:
   // max_idle: the idle connections kept per address. A burst opens more, closed again as they
@@ -50,8 +50,13 @@ class PeerPool {
   // request, and every frame of every request written before any reply is read: the nodes serve
   // the requests at once, and the call waits for the slowest. Throws std::runtime_error on failure.
   void RawGets(const std::vector<fusion::RemoteRequest>& reqs, uint32_t vec_bytes);
+  // The presence bitmap of the data node at addr (its RAW_BITMAP), for lazy-balanced's choice of
+  // holder (fusion::NodeEngine::LoadHolderBitmaps). Throws std::runtime_error on failure.
+  std::vector<uint64_t> RawBitmap(const std::string& addr);
 
  private:
+  // One request on a pooled connection; throws on failure or a status other than OK.
+  Frame Call(const std::string& addr, Frame req, const char* name);
   int Take(const std::string& addr);
   void Give(const std::string& addr, int fd);
 
