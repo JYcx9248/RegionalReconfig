@@ -70,10 +70,10 @@ func New(cfg config.Controller) (*Controller, error) {
 		return nil, fmt.Errorf("controller: InitialNodes must be >= 1")
 	}
 	switch cfg.Protocol {
-	case "lazy", "lazy-balanced", "lazy-stream", "copy-then-flip", "stop-and-copy", "remote":
+	case "lazy", "lazy-balanced", "lazy-balanced-global", "lazy-stream", "copy-then-flip", "stop-and-copy", "remote":
 	default:
-		return nil, fmt.Errorf("controller: unknown protocol %q (lazy | lazy-balanced | lazy-stream | copy-then-flip | stop-and-copy | remote)",
-			cfg.Protocol)
+		return nil, fmt.Errorf("controller: unknown protocol %q (lazy | lazy-balanced | lazy-balanced-global | lazy-stream | "+
+			"copy-then-flip | stop-and-copy | remote)", cfg.Protocol)
 	}
 	// The Remote baseline's data nodes take no raw vector, and an update batch brings its inserts'
 	// to their owners.
