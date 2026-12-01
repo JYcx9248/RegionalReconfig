@@ -285,8 +285,9 @@ Known limits of the raw-vector path:
   such page, from the node's own read IOPS. The writer's rounds let the vectors of one page that
   different queries fetched share it. One installer at a time (bootstrap, stream, writer).
 - The read cache (`include/fusion/raw_cache.h`, 2026-11-28) holds whole pages, keyed by page, in
-  at most `NodeOptions::raw_cache_bytes` (`rtier_node --raw-cache-share`, 5% of
-  `MemoryLimitBytes` by default), in up to 64 shards with a clock each. Re-ranking reads through a
+  at most `NodeOptions::raw_cache_bytes` (`rtier_node --raw-cache-share`, a share of
+  `MemoryLimitBytes`; none by default since 2026-12-01, 5% before), in up to 64 shards with a clock
+  each. Re-ranking reads through a
   `CachedPageReader` around its charged reader, so a hit is never charged; `RawStore::Get` looks
   up a page at a time and reads the misses whole -- a page's runs from one read. A page enters with
   its reference bit clear, so pages read once (a stream's, a worst-case query's) go first. Write

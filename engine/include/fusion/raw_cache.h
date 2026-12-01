@@ -4,10 +4,10 @@
 // (RAW_GET: a query's fetch, a stream's or a drain's pull) -- and a page read from the store is
 // kept. A hit costs no device read, so the read budget never sees it (fusion/read_budget.h).
 //
-// Bounded in bytes (NodeOptions::raw_cache_bytes; rtier_node --raw-cache-share, 5% of the memory
-// the node may use by default), whole pages, CLOCK eviction. A page enters with its reference bit
-// clear and gets it on a hit, so pages read once -- a stream's, or a worst-case query's -- are
-// the first to go, and the pages queries come back to stay.
+// Bounded in bytes (NodeOptions::raw_cache_bytes; rtier_node --raw-cache-share, a share of the
+// memory the node may use, none by default since 2026-12-01), whole pages, CLOCK eviction. A page
+// enters with its reference bit clear and gets it on a hit, so pages read once -- a stream's, or a
+// worst-case query's -- are the first to go, and the pages queries come back to stay.
 //
 // Installs change pages: RawStore::Put drops the pages it wrote here after its writes return and
 // before it sets their presence bits (Invalidate). A read that started before such a write could

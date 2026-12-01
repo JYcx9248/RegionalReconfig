@@ -71,8 +71,8 @@ static void Usage() {
                          machine's (an experiment's "FetchCacheShare"; default: 2 GB)
   --raw-cache-share F    the read cache of raw-vector pages in front of the node's raw vectors
                          (re-ranking's reads and those it serves to peers), as a share of the
-                         memory this node may use (an experiment's "RawCacheShare"; default 0.05,
-                         0 = none; fusion/raw_cache.h)
+                         memory this node may use (an experiment's "RawCacheShare"; default 0 =
+                         none; fusion/raw_cache.h)
   --max-list-len N       longest posting list a request may gather, with room for inserts
                          (default: the partitions' longest)
   --max-candidates N     the filter's candidate buffers, in postings per request, for lists that
@@ -143,12 +143,13 @@ int main(int argc, char** argv) {
           memory / 1e9);
     }
     {
-      // On by default: a share of what the node may use, so that one setting fits every machine.
-      const bool given = a.Has("raw-cache-share");
-      const double share = given ? std::stod(a.Str("raw-cache-share", "")) : 0.05;
+      // A share of what the node may use, so that one setting fits every machine. Off by default
+      // since 2026-12-01: the experiments run without it (it came, 2026-11-28, for a Remote with a
+      // cache, which the baseline no longer is).
+      const double share = std::stod(a.Str("raw-cache-share", "0"));
       FUSION_CHECK(share >= 0 && share < 1, "--raw-cache-share %g: want a share of memory in [0, 1)", share);
       const uint64_t memory = share > 0 ? MemoryLimitBytes() : 0;
-      FUSION_CHECK(memory > 0 || share == 0 || !given, "--raw-cache-share: the memory this node may use is unknown");
+      FUSION_CHECK(memory > 0 || share == 0, "--raw-cache-share: the memory this node may use is unknown");
       o.raw_cache_bytes = static_cast<uint64_t>(share * static_cast<double>(memory));
       if (o.raw_cache_bytes)
         Log("raw-vector read cache: %.2f GB, %g of the %.2f GB this node may use", o.raw_cache_bytes / 1e9, share,

@@ -351,15 +351,18 @@ func reconfigure(t *testing.T, cl *cluster, req protocol.RescaleReq) *protocol.R
 
 func TestReconfigUnderLoad(t *testing.T) {
 	f := getFixture(t)
+	// The read cache is off by default (the experiments run without it); here every node has one,
+	// so that its pages, dropped by installs and kept by reads, go through every protocol's moves.
+	readCache := []string{"--raw-cache-share", "0.05"}
 	for _, protocol := range []string{"lazy", "lazy-stream", "copy-then-flip", "stop-and-copy"} {
 		t.Run(protocol, func(t *testing.T) {
 			cl := newCluster(t, f, protocol, 2)
-			cl.addNode("n1", query.TwoPhase{})
-			cl.addNode("n2", query.TwoPhase{})
+			cl.addNode("n1", query.TwoPhase{}, readCache...)
+			cl.addNode("n2", query.TwoPhase{}, readCache...)
 			if err := cl.wait(cl.ctl.Ready, 60*time.Second); err != nil {
 				t.Fatalf("initial deployment: %v (%s)", err, cl.ctl.LastError())
 			}
-			cl.addNode("n3", query.TwoPhase{}) // registers idle; joins at scale-out
+			cl.addNode("n3", query.TwoPhase{}, readCache...) // registers idle; joins at scale-out
 			checkResidency(t, cl)
 
 			stop := startLoad(cl, 4)
@@ -388,8 +391,8 @@ func TestReconfigUnderLoad(t *testing.T) {
 				t.Errorf("new node's raw vectors %+v: want them all from peers -- one per PQ code, or with "+
 					"lazy only those queries needed", raw)
 			}
-			// Every data node runs with its read cache (rtier_node's default, 5% of memory), and the
-			// queries' reads hit it: the answers above came through it.
+			// Every data node runs with its read cache (5% of memory, readCache), and the queries'
+			// reads hit it: the answers above came through it.
 			var hits uint64
 			for id, n := range cl.ctl.Status().Table.Nodes {
 				info, err := nodeclient.New(n.NodeAddr, 1).Info(cl.ctx)
