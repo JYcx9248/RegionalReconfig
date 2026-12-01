@@ -164,6 +164,30 @@ data for the eager baselines' copy before the flip. The pacing stays as it is, f
 fixed rate, not adapted to foreground latency, and no byte rate for the drain beyond what
 `RawStreams`, `RawBatchBytes` and the source's read budget allow.
 
+**The Remote baseline (`"Protocol": "remote"`, 2026-12-01):** Koala's Remote, with our own raw
+store as the remote store. Every raw vector stays in a separate tier of raw-store nodes on machines
+of their own (`rtier_rawstore`; `"RemoteNodes": N`, on a cluster `Hosts.Remote`), which serve raw
+vectors by location (`RAW_GET`, as a holder serves a lazy fetch). Node I of N holds the vectors on
+the pages p with hash(p) mod N = I (`fusion/raw_remote.h`). The data nodes route each vector to
+its node themselves, as Koala's workers route each key to a server of their remote store: no entry
+point, and the hot partitions' pages spread over the whole tier, which the data nodes' partitions
+never are. A tier node reads as a data node reads for re-ranking: whole pages, each once per
+request, O_DIRECT (not the page cache), at the same queue depth, counted -- behind a read cache only
+if the experiment sets `RawCacheShare`, as a data node's. A data node runs with `rtier_node
+--raw-remote` and holds no raw vector, not even in a read cache (Koala's workers keep nothing they
+read from their remote store):
+- a re-ranking reads every candidate's vector from the tier, one request per tier node, all at
+  once, before it takes an engine worker;
+- it computes the distances in memory, with the answer of a node that holds the vectors;
+- only the candidates' vectors cross the network, and the stats log's `remote` counts them.
+
+So a re-ranking costs the same device reads as on a node that holds its vectors, read on a tier
+node's SSD over the network instead of on the data node's own. A reconfiguration stages the
+posting lists and PQ codes and flips as lazy's does, and nothing else moves: no fetch, no stream,
+no drain (a node that leaves holds nothing). The bootstrap reads no page file, which only the
+tier's hosts need. No update batch, rebuild or warmup runs with it. Each tier node's stats log
+comes to `rawstore-s<k>.jsonl` in the results, on the run's clock.
+
 **Placement (decided part of U3):** `Placement: even-reversible-graph` (the default) keeps
 partition counts even and moves partitions only from existing to new nodes on scale-out -- each
 donor gives its excess -- and from leaving to remaining nodes on scale-in, where it sends every
@@ -580,10 +604,13 @@ when there are fewer GPUs than nodes). With `"NodeResources"`, the `"host"` reco
 included.
 
 `"Protocol"` picks the reconfiguration protocol (`lazy`, the default; `lazy-stream`,
-`copy-then-flip` and `stop-and-copy` as baselines). `"RawStreams"`, `"RawBatchBytes"` and
+`copy-then-flip`, `stop-and-copy` and `remote` as baselines). `"RawStreams"`, `"RawBatchBytes"` and
 `"RawPath"` set how a stream pulls (`"RawPath"`: `node`, or `agent`, the default only when
 `"TransferRateBytesPerSec"` paces the agents), and `"RawPriority"` its class on the agent path.
-Each node keeps its raw vectors in `<WorkDir>/<node>/raw.pages`.
+Each node keeps its raw vectors in `<WorkDir>/<node>/raw.pages`. `"Protocol": "remote"` needs
+`"RemoteNodes": N`: the runner starts the raw-vector tier's nodes `s1` ... `sN` first, in
+`<WorkDir>/s<k>`, and gives every data node their addresses (`configs/experiment.small-remote-2to3.json`
+is the small experiment's 2 -> 3 -> 2 on a tier of two).
 
 ## Run on a cluster
 
@@ -604,7 +631,12 @@ way Koala's runner deploys. `"Hosts"` names the host of each node:
 
 `Nodes` are the hosts of n1, n2, n3 (a host may repeat): an SSH destination that is also the
 address the others reach it at, or both. `Root` is where the nodes reach this machine (default:
-found from the route to them), `User` the SSH login, and `SSHOptions` more options for ssh.
+found from the route to them), `User` the SSH login, and `SSHOptions` more options for ssh. With
+`"Protocol": "remote"`, `Remote` lists the hosts of the raw-vector tier's nodes, s1 first, in
+`Nodes`' format. They start before the data nodes and get `rtier_rawstore`, the partitions'
+manifest and the index's page file, which the data nodes' hosts then do without. Their stats logs
+come back after the run (`rawstore-s<k>.jsonl`), on the root's clock, through the clock each
+node's READY line gave.
 
 This machine, the root, runs the stages, the controller and the load generator. It first checks
 every host over SSH: a login without a prompt, rsync, writable directories, and an engine build

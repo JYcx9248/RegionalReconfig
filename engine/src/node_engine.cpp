@@ -17,6 +17,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -33,6 +34,7 @@
 #include "fusion/layout.h"
 #include "fusion/partition.h"
 #include "fusion/pq.h"
+#include "fusion/raw_remote.h"
 
 namespace fusion {
 namespace {
@@ -308,12 +310,17 @@ class NodeEngineImpl : public NodeEngine {
     }
 
     // Raw vectors: node-level too, a sparse copy of the page file filled as partitions arrive
-    // (fusion/raw_store.h). The index's page file is only read to bootstrap.
+    // (fusion/raw_store.h). The index's page file is only read to bootstrap. A node of the Remote
+    // baseline keeps nothing it reads from the tier, as Koala's workers keep nothing they read from
+    // their remote store: its store stays empty, with no read cache.
     RawLayout raw_layout = man.raw;  // with room for the locations of inserted vectors
     raw_layout.num_pages = std::max<uint64_t>(raw_layout.num_pages, o.max_pages);
     FUSION_CHECK(!o.raw_reuse || !o.raw_file.empty(), "raw vectors to reuse need their file (--raw-file)");
+    FUSION_CHECK(o.raw_remote.empty() || (!o.raw_reuse && o.max_vectors == 0 && o.max_pages == 0),
+                 "a node on the remote raw-vector tier holds no raw vector of its own (--raw-reuse) and takes no "
+                 "inserted ones (--max-vectors, --max-pages)");
     raw_ = std::make_unique<RawStore>(o.raw_file, raw_layout, o.direct_io, o.raw_reuse);
-    raw_->SetCache(o.raw_cache_bytes);
+    raw_->SetCache(o.raw_remote.empty() ? o.raw_cache_bytes : 0);
     // Every device read is counted; with --peer-reads-first, at most --io-depth are at the device
     // at once, peers' first; only --read-iops limits their rate (fusion/read_budget.h).
     FUSION_CHECK(!(o.peer_reads_first && o.own_reads_first), "peers' reads first or the node's own first, not both");
@@ -456,6 +463,7 @@ class NodeEngineImpl : public NodeEngine {
   // ----------------------------------------------------- generations (U14 full rebuild)
   void SwitchGeneration(uint32_t generation, const std::string& index_dir, const std::string& partitions_dir,
                         uint32_t max_candidates) override {
+    OwnRawOnly("a full rebuild");  // it places the next generation where the raw vectors are
     // Everything the generation brings is read and checked before anything changes.
     const IndexMeta meta = IndexMeta::Load(JoinPath(index_dir, files::kMeta));
     FUSION_CHECK(meta.GetU64("dim") == dim_ && ParseDType(meta.Get("dtype")) == DTypeOf<T>(),
@@ -863,7 +871,13 @@ class NodeEngineImpl : public NodeEngine {
     rs->holders.reset(new std::atomic<uint16_t>[ids.size()]);
     if (pq == PQSource::kIndex) {
       FillFromIndex(d.ids);
-      FillRawFromIndex(d.locs);
+      if (!raw_remote()) FillRawFromIndex(d.locs);
+      for (size_t j = 0; j < ids.size(); ++j) rs->SetHolder(j, kSelfHolder);
+    } else if (raw_remote()) {
+      // The Remote baseline: whichever node held a vector before, this one reads it from the remote
+      // tier, so no posting names a holder -- not even a partition coming back, whose postings name
+      // this node, which holds nothing.
+      if (pq == PQSource::kGenIndex) FillFromIndex(d.ids);
       for (size_t j = 0; j < ids.size(); ++j) rs->SetHolder(j, kSelfHolder);
     } else {
       // A generation's partitions after a full rebuild (U14): the codes the node lacks come from
@@ -958,6 +972,7 @@ class NodeEngineImpl : public NodeEngine {
 
   // ------------------------------------------------------------ update batches (U14)
   std::vector<StageResult> StageVersions(const std::vector<VersionStage>& parts, const VersionEdits& e) override {
+    OwnRawOnly("an update batch");  // its inserted vectors' raw vectors would stay here
     // A batch lengthens and adds lists, which buffers sized for the lists have no room for.
     FUSION_CHECK(!opts_.max_candidates,
                  "this node's candidate buffers are sized for lists that never change (--max-candidates %u): "
@@ -1215,6 +1230,7 @@ class NodeEngineImpl : public NodeEngine {
   }
 
   void SetFetchExtra(uint32_t n, const std::vector<uint16_t>& from, uint32_t refill) override {
+    if (n) OwnRawOnly("FetchExtra");
     FUSION_CHECK(n == 0 || refill == 0 || !from.empty(),
                  "FetchExtra with a refill needs the holders whose vectors are to come");
     std::unique_lock<std::mutex> l(extra_mu_);
@@ -1333,6 +1349,7 @@ class NodeEngineImpl : public NodeEngine {
 
   // ------------------------------------------------------------- raw vectors
   void RawMissingStream(const std::vector<uint32_t>& partitions, const RawSink& sink) override {
+    OwnRawOnly("RAW_MISSING");  // every raw vector would be missing, and stay so
     std::vector<std::shared_ptr<const ResidentSegment>> segs;
     {
       std::lock_guard<std::mutex> l(seg_mu_);
@@ -1379,6 +1396,7 @@ class NodeEngineImpl : public NodeEngine {
   }
 
   uint64_t RawHeldByStream(uint16_t holder, const RawSink& sink) override {
+    OwnRawOnly("RAW_HELD_BY");  // no posting names a holder: a node that leaves holds nothing
     FUSION_CHECK(Fetchable(holder), "node ID %u is reserved", holder);
     std::vector<std::shared_ptr<const ResidentSegment>> segs;
     {
@@ -1459,6 +1477,7 @@ class NodeEngineImpl : public NodeEngine {
   }
 
   RawPutResult RawPut(const uint32_t* locs, size_t n, const uint8_t* vecs) override {
+    OwnRawOnly("RAW_PUT");
     RawPutResult r;
     r.installed = raw_->Put(locs, n, vecs, RawOrigin::kStreamed);
     r.skipped = n - r.installed;
@@ -1468,6 +1487,7 @@ class NodeEngineImpl : public NodeEngine {
   // Inserted vectors (U14) go where fetched ones go -- the cache, served from memory until the
   // writer installs them -- but into their own queue, which the writer takes last.
   RawPutResult RawAdd(const uint32_t* locs, size_t n, const uint8_t* vecs) override {
+    OwnRawOnly("RAW_ADD");
     const uint32_t vb = raw_->layout().vec_bytes;
     const uint64_t space = raw_->layout().locations();
     for (size_t i = 0; i < n; ++i)
@@ -1556,6 +1576,7 @@ class NodeEngineImpl : public NodeEngine {
   // straight to the SSD as a stream's batch: nothing waits for these vectors in memory, and a
   // copy of a whole partition must not pass through the fetch cache and its writer.
   RawPutResult RawPull(const uint32_t* locs, const uint32_t* lists, size_t n) override {
+    OwnRawOnly("RAW_PULL");
     const std::vector<uint32_t> absent = RawAbsent(locs, n);
     std::vector<std::pair<Posting, uint16_t>> want;  // the postings to pull through, and holders
     std::map<uint32_t, std::shared_ptr<const ResidentSegment>> segs;  // by partition: the newest
@@ -1647,7 +1668,9 @@ class NodeEngineImpl : public NodeEngine {
   RawStats raw_stats(bool settle) const override {
     if (settle) DrainWrites();
     RawStats st = raw_->Stats();
-    CountCachedAndPending(&st);
+    // A node of the Remote baseline leaves every named vector where it is, in the remote tier:
+    // nothing is pending.
+    if (!raw_remote()) CountCachedAndPending(&st);
     return st;
   }
 
@@ -1707,6 +1730,25 @@ class NodeEngineImpl : public NodeEngine {
     fetcher_ = std::move(fetcher);
   }
 
+  void SetRemoteFetcher(RemoteFetcher fetcher) override {
+    std::lock_guard<std::mutex> l(raw_mu_);
+    remote_fetcher_ = std::move(fetcher);
+  }
+
+  bool raw_remote() const override { return !opts_.raw_remote.empty(); }
+
+  RemoteStats remote_stats() const override {
+    RemoteStats r;
+    auto get = [](const std::atomic<uint64_t>& a) { return a.load(std::memory_order_relaxed); };
+    r.nodes = opts_.raw_remote.size();
+    r.calls = get(rc_.calls);
+    r.vectors = get(rc_.vectors);
+    r.requests = get(rc_.requests);
+    r.us = get(rc_.us);
+    r.failed = get(rc_.failed);
+    return r;
+  }
+
   // --------------------------------------------------------------- primitives
   uint32_t Navigate(const void* query, uint32_t nprobe, uint32_t ef, uint32_t* lists, uint32_t graph) override {
     return NavigateImpl(static_cast<const T*>(query), nprobe, ef, graph, lists);
@@ -1735,6 +1777,10 @@ class NodeEngineImpl : public NodeEngine {
 
   uint32_t FetchForRerank(const uint32_t* ids, uint32_t n, const uint32_t* lists, const uint32_t* versions,
                           uint32_t nlists, double* fetch_us) override {
+    if (raw_remote()) {  // nothing is fetched: ReadRemote reads what a re-ranking needs
+      if (fetch_us) *fetch_us = 0;
+      return 0;
+    }
     std::vector<uint32_t> locs(n);
     LocateCandidates(ids, n, nlists, locs.data());
     Timer t;
@@ -1747,6 +1793,13 @@ class NodeEngineImpl : public NodeEngine {
                   const uint32_t* lists, const uint32_t* versions, uint32_t nlists,
                   uint32_t* out_ids, float* out_dists, RerankStats* st) override {
     FUSION_CHECK(k >= 1, "k must be >= 1");
+    if (raw_remote()) {
+      FUSION_CHECK(nlists <= opts_.max_nprobe, "%u lists exceed max_nprobe %u", nlists, opts_.max_nprobe);
+      *st = RerankStats();
+      std::unique_ptr<uint8_t[]> vecs(new uint8_t[static_cast<size_t>(n) * geom_.vec_bytes]);
+      ReadRemote(ids, n, vecs.get(), st);
+      return RerankVectors(wi, query, ids, vecs.get(), n, k, out_ids, out_dists, st);
+    }
     Worker& w = *workers_.at(static_cast<size_t>(wi));
     RerankParams rp;
     rp.k = k;
@@ -1804,12 +1857,47 @@ class NodeEngineImpl : public NodeEngine {
     return static_cast<uint32_t>(keep);
   }
 
+  void ReadRemote(const uint32_t* ids, uint32_t n, uint8_t* vecs, RerankStats* st) override {
+    if (!raw_remote()) throw std::invalid_argument("ReadRemote: this node reads its own raw store (no --raw-remote)");
+    std::vector<uint32_t> locs(n);
+    LocateCandidates(ids, n, 0, locs.data());
+    ReadVectors(locs.data(), n, vecs, st);
+  }
+
+  uint32_t RerankVectors(int wi, const void* query, const uint32_t* ids, const uint8_t* vecs, uint32_t n, uint32_t k,
+                         uint32_t* out_ids, float* out_dists, RerankStats* st) override {
+    FUSION_CHECK(k >= 1, "k must be >= 1");
+    FUSION_CHECK(n <= opts_.max_rerank, "rerank input %u exceeds max_rerank %u", n, opts_.max_rerank);
+    Worker& w = *workers_.at(static_cast<size_t>(wi));
+    const T* q = static_cast<const T*>(query);
+    const uint32_t vb = geom_.vec_bytes;
+    Timer t;
+    // The k smallest (distance, ID) pairs, in order: what HeuristicRerank keeps with a fixed n, its
+    // distances computed the same way, so the answer is the one a node holding the vectors gives.
+    w.merged.clear();
+    for (uint32_t i = 0; i < n; ++i)
+      w.merged.emplace_back(L2Sqr(q, reinterpret_cast<const T*>(vecs + static_cast<size_t>(i) * vb), dim_), ids[i]);
+    const size_t keep = std::min<size_t>(k, w.merged.size());
+    std::partial_sort(w.merged.begin(), w.merged.begin() + keep, w.merged.end());
+    for (size_t i = 0; i < keep; ++i) {
+      out_dists[i] = w.merged[i].first;
+      out_ids[i] = w.merged[i].second;
+    }
+    st->reranked += n;
+    st->compute_us += t.Us();
+    return static_cast<uint32_t>(keep);
+  }
+
   uint32_t SearchLocal(int wi, const void* query, const SearchParams& p, uint32_t* ids,
                        float* dists, QueryStats* st) override {
     FUSION_CHECK(p.nprobe >= 1 && p.nprobe <= opts_.max_nprobe, "nprobe %u outside [1, %u]",
                  p.nprobe, opts_.max_nprobe);
     FUSION_CHECK(p.rerank >= 1 && p.rerank <= opts_.max_rerank, "rerank %u outside [1, %u]",
                  p.rerank, opts_.max_rerank);
+    // The early stop reads a mini-batch's pages at a time; a node of the Remote baseline reads all
+    // of a re-ranking's at once.
+    if (raw_remote() && p.rr.heuristic)
+      throw std::invalid_argument("a node on the remote raw-vector tier re-ranks every candidate: no heuristic");
     Timer total;
     Worker& w = *workers_.at(static_cast<size_t>(wi));
     FilterWorker* fw = filter_->worker(wi);
@@ -1847,6 +1935,14 @@ class NodeEngineImpl : public NodeEngine {
     RerankParams rp = p.rr;
     rp.k = p.k;
     st->rerank = RerankStats();
+    if (raw_remote()) {  // the Remote baseline: every candidate's vector from the tier, no early stop
+      std::unique_ptr<uint8_t[]> vecs(new uint8_t[static_cast<size_t>(nt) * geom_.vec_bytes]);
+      ReadVectors(w.locs.data(), nt, vecs.get(), &st->rerank);
+      const uint32_t cnt = RerankVectors(wi, query, fw->result_ids(), vecs.get(), nt, p.k, ids, dists, &st->rerank);
+      st->rerank_us = t.Us();
+      st->total_us = total.Us();
+      return cnt;
+    }
     st->rerank.fetched =
         static_cast<uint32_t>(EnsureRawInLists(w.locs.data(), nt, w.lists.data(), nullptr, nl));
     // Re-ranked from the SSD below (heuristic order): a candidate fetched by this query or an
@@ -1906,12 +2002,20 @@ class NodeEngineImpl : public NodeEngine {
                    (unsigned long long)pq.capacity, filter_->code_bytes() / mb,
                    store_->codes() ? "" : ", no copy in host memory");
     const RawStats raw = raw_stats(false);
-    s += StrFormat("  SSD tier         : raw vectors of %llu of %llu locations (%.1f MB, %llu pending), "
-                   "a sparse copy of the '%s' page file in %s (%s I/O)\n",
-                   (unsigned long long)raw.present, (unsigned long long)raw.locations,
-                   raw.present * raw.vec_bytes / mb, (unsigned long long)raw.pending,
-                   layout_name_.c_str(), raw_->path().c_str(),
-                   raw_->pages().direct() ? "direct" : "buffered");
+    if (raw_remote()) {
+      std::string nodes;
+      for (const auto& a : opts_.raw_remote) nodes += (nodes.empty() ? "" : ", ") + a;
+      s += StrFormat("  SSD tier         : none here: every raw vector is read from the remote tier of %zu "
+                     "nodes (%s), by its location in the '%s' page file, and none is kept\n",
+                     opts_.raw_remote.size(), nodes.c_str(), layout_name_.c_str());
+    } else {
+      s += StrFormat("  SSD tier         : raw vectors of %llu of %llu locations (%.1f MB, %llu pending), "
+                     "a sparse copy of the '%s' page file in %s (%s I/O)\n",
+                     (unsigned long long)raw.present, (unsigned long long)raw.locations,
+                     raw.present * raw.vec_bytes / mb, (unsigned long long)raw.pending,
+                     layout_name_.c_str(), raw_->path().c_str(),
+                     raw_->pages().direct() ? "direct" : "buffered");
+    }
     if (opts_.read_iops || opts_.peer_reads_first || opts_.own_reads_first)
       s += StrFormat("  device reads     : %s%s\n",
                      opts_.read_iops ? StrFormat("%llu a second", (unsigned long long)opts_.read_iops).c_str()
@@ -1945,6 +2049,64 @@ class NodeEngineImpl : public NodeEngine {
     Worker& w;
     ~PinScope() { w.held.clear(); }
   };
+
+  // What a node of the Remote baseline refuses: anything that would bring it raw vectors, or
+  // that needs postings to name their holders.
+  void OwnRawOnly(const char* what) const {
+    if (raw_remote())
+      throw std::invalid_argument(StrFormat("%s: this node reads every raw vector from the remote tier (Remote "
+                                            "baseline) and holds none",
+                                            what));
+  }
+
+  // ReadRemote's reads: the raw vectors at locs into vecs, each from the node of the remote tier
+  // that holds its page (fusion/raw_remote.h) -- one request per node, its locations ascending, so
+  // that the node reads its pages in order, all at once -- and none kept.
+  void ReadVectors(const uint32_t* locs, uint32_t n, uint8_t* vecs, RerankStats* st) {
+    const RawLayout& L = raw_->layout();
+    const size_t vb = L.vec_bytes;
+    const uint32_t nodes = static_cast<uint32_t>(opts_.raw_remote.size());
+    std::vector<uint32_t> order(n);
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return locs[a] < locs[b]; });
+    std::vector<std::vector<uint32_t>> want(nodes), where(nodes);  // by node: locations, and their candidates
+    for (uint32_t i : order) {
+      const uint32_t node = RemoteNode(L.page(locs[i]), nodes);
+      want[node].push_back(locs[i]);
+      where[node].push_back(i);
+    }
+    std::vector<std::unique_ptr<uint8_t[]>> got(nodes);
+    std::vector<RemoteRequest> reqs;
+    for (uint32_t s = 0; s < nodes; ++s) {
+      if (want[s].empty()) continue;
+      got[s].reset(new uint8_t[want[s].size() * vb]);
+      reqs.push_back({&opts_.raw_remote[s], want[s].data(), want[s].size(), got[s].get()});
+    }
+    Timer t;
+    if (!reqs.empty()) {
+      RemoteFetcher fetch;
+      {
+        std::lock_guard<std::mutex> l(raw_mu_);
+        fetch = remote_fetcher_;
+      }
+      try {
+        if (!fetch) throw std::runtime_error("this node has no remote fetcher");
+        fetch(reqs);
+      } catch (const std::exception& e) {
+        rc_.failed.fetch_add(1, std::memory_order_relaxed);
+        throw RawMissingError(StrFormat("reading %u raw vectors from the remote raw-vector tier: %s", n, e.what()));
+      }
+    }
+    const double us = t.Us();
+    rc_.calls.fetch_add(1, std::memory_order_relaxed);  // a call that failed counts in failed alone
+    rc_.vectors.fetch_add(n, std::memory_order_relaxed);
+    rc_.requests.fetch_add(reqs.size(), std::memory_order_relaxed);
+    rc_.us.fetch_add(static_cast<uint64_t>(us), std::memory_order_relaxed);
+    for (uint32_t s = 0; s < nodes; ++s)
+      for (size_t j = 0; j < want[s].size(); ++j)
+        std::memcpy(vecs + static_cast<size_t>(where[s][j]) * vb, got[s].get() + j * vb, vb);
+    st->io_us += us;
+  }
 
   // The distinct vectors a segment's postings name, ascending, each with its raw-vector location
   // (its first posting's: PQStore::Ref checks it against the one recorded). A bit per vector ID
@@ -3175,6 +3337,13 @@ class NodeEngineImpl : public NodeEngine {
   mutable uint64_t named_version_ = 0;
   mutable std::vector<uint64_t> named_;  // locations the resident partitions name (a bit each)
   RawFetcher fetcher_;
+  // The Remote baseline (NodeOptions::raw_remote): how raw vectors come from the remote tier (under
+  // raw_mu_), and the reads (remote_stats).
+  RemoteFetcher remote_fetcher_;
+  struct RemoteCounters {
+    std::atomic<uint64_t> calls{0}, vectors{0}, requests{0}, us{0}, failed{0};
+  };
+  RemoteCounters rc_;
   std::vector<std::unique_ptr<Worker>> workers_;
 };
 

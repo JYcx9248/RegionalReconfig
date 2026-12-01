@@ -72,7 +72,11 @@ static void Usage() {
   --raw-cache-share F    the read cache of raw-vector pages in front of the node's raw vectors
                          (re-ranking's reads and those it serves to peers), as a share of the
                          memory this node may use (an experiment's "RawCacheShare"; default 0 =
-                         none; fusion/raw_cache.h)
+                         none; fusion/raw_cache.h). Not with --raw-remote
+  --raw-remote LIST      the Remote baseline (protocol "remote"): the nodes of the remote raw-vector
+                         tier, rtier_rawstore's HOST:PORT for nodes 0, 1, ... comma-separated. Every
+                         raw vector a re-ranking needs is read from there, by location, and none is
+                         kept here, not even in a read cache: the bootstrap reads no page file
   --max-list-len N       longest posting list a request may gather, with room for inserts
                          (default: the partitions' longest)
   --max-candidates N     the filter's candidate buffers, in postings per request, for lists that
@@ -142,16 +146,26 @@ int main(int argc, char** argv) {
       Log("fetch cache: at most %.2f GB, %g of the %.2f GB this node may use", o.fetch_cache_bytes / 1e9, share,
           memory / 1e9);
     }
+    for (std::string rest = a.Str("raw-remote", ""); !rest.empty();) {
+      const size_t comma = rest.find(',');
+      const std::string addr = rest.substr(0, comma);
+      FUSION_CHECK(addr.rfind(':') != std::string::npos, "--raw-remote: %s is not HOST:PORT", addr.c_str());
+      o.raw_remote.push_back(addr);
+      rest = comma == std::string::npos ? "" : rest.substr(comma + 1);
+    }
     {
       // A share of what the node may use, so that one setting fits every machine. Off by default
       // since 2026-12-01: the experiments run without it (it came, 2026-11-28, for a Remote with a
       // cache, which the baseline no longer is).
       const double share = std::stod(a.Str("raw-cache-share", "0"));
       FUSION_CHECK(share >= 0 && share < 1, "--raw-cache-share %g: want a share of memory in [0, 1)", share);
-      const uint64_t memory = share > 0 ? MemoryLimitBytes() : 0;
-      FUSION_CHECK(memory > 0 || share == 0, "--raw-cache-share: the memory this node may use is unknown");
+      const uint64_t memory = share > 0 && o.raw_remote.empty() ? MemoryLimitBytes() : 0;
+      FUSION_CHECK(memory > 0 || share == 0 || !o.raw_remote.empty(),
+                   "--raw-cache-share: the memory this node may use is unknown");
       o.raw_cache_bytes = static_cast<uint64_t>(share * static_cast<double>(memory));
-      if (o.raw_cache_bytes)
+      if (!o.raw_remote.empty())
+        Log("raw-vector read cache: none (a node on the remote raw-vector tier keeps nothing it reads)");
+      else if (o.raw_cache_bytes)
         Log("raw-vector read cache: %.2f GB, %g of the %.2f GB this node may use", o.raw_cache_bytes / 1e9, share,
             memory / 1e9);
       else

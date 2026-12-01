@@ -137,6 +137,11 @@ func (c *Controller) Rebuild(ctx context.Context, req protocol.RebuildReq) (*pro
 	if c.Ready.IsBlocked() {
 		return nil, fmt.Errorf("controller: initial deployment has not finished (%s)", c.LastError())
 	}
+	// A rebuild places the next generation where the raw vectors are, and the Remote baseline's
+	// data nodes hold none.
+	if c.cfg.Protocol == "remote" {
+		return nil, fmt.Errorf("controller: protocol remote takes no full rebuild")
+	}
 	if !c.reconfigRunning.CompareAndSwap(false, true) {
 		return nil, fmt.Errorf("controller: another reconfiguration or an update batch is in progress, retry later")
 	}

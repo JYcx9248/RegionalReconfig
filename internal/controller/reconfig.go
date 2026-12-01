@@ -330,6 +330,9 @@ func (c *Controller) run(ctx context.Context, cur *epoch.Table, t target, trigge
 		return c.copyThenFlip(ctx, triggered, cur, t.next, t.changes, t.added, t.removed, false, rawBeforeFlip, nil)
 	case "stop-and-copy":
 		return c.copyThenFlip(ctx, triggered, cur, t.next, t.changes, t.added, t.removed, true, rawBeforeFlip, nil)
+	// The Remote baseline moves no raw vector at all, so a migration is its plan too.
+	case "remote":
+		return c.copyThenFlip(ctx, triggered, cur, t.next, t.changes, t.added, t.removed, false, rawRemote, nil)
 	}
 	return nil, fmt.Errorf("controller: unknown protocol %q", c.cfg.Protocol)
 }
@@ -347,11 +350,17 @@ const (
 	rawStreamAfterFlip
 	// rawBeforeFlip ("copy-then-flip", "stop-and-copy"): all of them before the flip.
 	rawBeforeFlip
+	// rawRemote ("remote", a baseline, Koala's Remote): never. Every raw vector stays in the remote
+	// raw-vector tier, a set of raw-store nodes apart from the data nodes (rtier_rawstore), and
+	// every re-ranking reads its candidates' from there and keeps none (rtier_node --raw-remote). A
+	// data node holds no raw vector, so one that leaves is not drained.
+	rawRemote
 )
 
 // copyThenFlip is the reconfiguration protocol: "lazy" (the default) with rawOnDemand,
 // "lazy-stream" with rawStreamAfterFlip, "copy-then-flip" with rawBeforeFlip, and with
-// stopTheWorld too the stop-and-copy baseline (Koala's stop-and-restart):
+// stopTheWorld too the stop-and-copy baseline (Koala's stop-and-restart); "remote" with rawRemote
+// is lazy's protocol for a cluster whose raw vectors are all in the remote tier:
 //
 //  1. PREPARE  aggregators of the next epoch pre-connect to its data nodes, and its entries to
 //     its aggregators; destinations pull the moved partitions' posting lists, from the current
@@ -379,7 +388,8 @@ const (
 //     leaves is drained first, so it can go offline once the rescale returns, whatever placement
 //     the reconfiguration went to. A task migration (migrate, lazy only) is not drained: its
 //     source stays the holder, and its vectors come on demand and, with FetchExtra, in the
-//     background, until no posting names it (migrateRaw).
+//     background, until no posting names it (migrateRaw). With rawRemote there is no step 6 or
+//     7: the nodes hold no raw vectors, and those of the remote tier stay where they are.
 //
 // Failures: before the flip, partitions already copied to destinations are dropped again and
 // the old epoch stays in force. After the flip, the protocol stops and keeps every old copy
@@ -659,6 +669,8 @@ func (c *Controller) copyThenFlip(ctx context.Context, triggered time.Time, cur 
 	drainDone := make(chan struct{})
 	var drainErr error
 	switch {
+	case raw == rawRemote: // a node that leaves holds no raw vector: the remote tier holds them all
+		close(drainDone)
 	case len(removed) > 0 && migrate != nil:
 		go func() {
 			defer close(drainDone)

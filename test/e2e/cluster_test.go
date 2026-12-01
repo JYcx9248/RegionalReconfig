@@ -266,7 +266,15 @@ func startNodeWith(f *fixture, index, parts string, extra ...string) (string, fu
 		}
 		args = append(args, "--max-candidates", fmt.Sprint(c))
 	}
-	cmd := exec.Command(filepath.Join(f.bin, "rtier_node"), args...)
+	return startProc(f, "rtier_node", args...)
+}
+
+// startProc launches one of the engine's servers (rtier_node, rtier_rawstore) and waits for its
+// READY line. Its stderr goes to a log file in the fixture directory; stop() interrupts it, waits
+// for it, and reports sanitizer findings (when the engine is built with -fsanitize) or a failed
+// exit.
+func startProc(f *fixture, bin string, args ...string) (string, func() error, error) {
+	cmd := exec.Command(filepath.Join(f.bin, bin), args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return "", nil, err
@@ -290,7 +298,7 @@ func startNodeWith(f *fixture, index, parts string, extra ...string) (string, fu
 		case werr = <-done:
 		case <-time.After(10 * time.Second):
 			cmd.Process.Kill()
-			werr = fmt.Errorf("rtier_node did not stop within 10s")
+			werr = fmt.Errorf("%s did not stop within 10s", bin)
 		}
 		logf.Close()
 		out, _ := os.ReadFile(logPath)
@@ -298,16 +306,22 @@ func startNodeWith(f *fixture, index, parts string, extra ...string) (string, fu
 			return fmt.Errorf("sanitizer report in %s", logPath)
 		}
 		if werr != nil {
-			return fmt.Errorf("rtier_node exit: %v (log %s)", werr, logPath)
+			return fmt.Errorf("%s exit: %v (log %s)", bin, werr, logPath)
 		}
 		return nil
 	}
 	line, err := bufio.NewReader(stdout).ReadString('\n')
 	if err != nil || !strings.HasPrefix(line, "READY tcp=") {
 		stop()
-		return "", nil, fmt.Errorf("rtier_node did not start: %q %v (log %s)", line, err, logPath)
+		return "", nil, fmt.Errorf("%s did not start: %q %v (log %s)", bin, line, err, logPath)
 	}
-	return "127.0.0.1:" + strings.TrimSpace(strings.TrimPrefix(line, "READY tcp=")), stop, nil
+	// rtier_rawstore's line goes on with its clock ("t=...").
+	port := strings.Fields(strings.TrimPrefix(line, "READY tcp="))
+	if len(port) == 0 {
+		stop()
+		return "", nil, fmt.Errorf("%s: no port in %q (log %s)", bin, line, logPath)
+	}
+	return "127.0.0.1:" + port[0], stop, nil
 }
 
 // heldTracker records which partitions each node has owned so far: with a static dataset a

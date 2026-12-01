@@ -23,6 +23,7 @@
 #include <set>
 #include <thread>
 
+#include "../node/raw_server.h"
 #include "../node/server.h"
 #include "../node/stream.h"
 #include "fusion/builder.h"
@@ -34,6 +35,7 @@
 #include "fusion/layout.h"
 #include "fusion/node_engine.h"
 #include "fusion/partition.h"
+#include "fusion/raw_remote.h"
 #include "fusion/raw_store.h"
 
 using namespace fusion;
@@ -4294,6 +4296,231 @@ void TestCandidateBuffers() {
   CHECK(s->generation() == 1);
 }
 
+// The number after the first "key": in a JSON text (0 if none).
+uint64_t JsonNumber(const std::string& json, const std::string& key) {
+  const size_t at = json.find("\"" + key + "\":");
+  return at == std::string::npos ? 0 : std::stoull(json.substr(at + key.size() + 3));
+}
+
+// The Remote baseline (NodeOptions::raw_remote): nodes that hold no raw vector re-rank from the
+// remote raw-vector tier -- two nodes of it here, in process, each serving the vectors on its shard
+// of the index's page file over TCP (RAW_GET) -- keep none of them, and answer as a node holding
+// the vectors does, bit for bit, whether the engine runs both steps (Rerank) or the server does
+// (RERANK). A partition moves between two such nodes and back with no holder to name.
+void TestRemoteRawTier() {
+  Fixture& f = GetFixture();
+  static const PartitionManifest man = PartitionManifest::Load(f.parts);
+  const RawLayout& L = man.raw;
+  const std::string page_file = JoinPath(f.index, files::LayoutVectors(man.layout));
+  std::vector<std::unique_ptr<rtier::RawServer>> tier;
+  std::vector<std::string> addrs;
+  for (uint32_t i = 0; i < 2; ++i) {
+    rtier::RawServerOptions ro;
+    ro.pages = page_file;
+    ro.layout = L;
+    ro.node = i;
+    ro.nodes = 2;
+    ro.direct = false;
+    ro.cache_bytes = 8ull * L.page_size;  // a few pages: most reads reach the file
+    tier.push_back(std::make_unique<rtier::RawServer>(ro));
+    addrs.push_back("127.0.0.1:" + std::to_string(tier.back()->ListenTcp("127.0.0.1", 0)));
+  }
+  std::vector<std::thread> serving;
+  for (auto& s : tier) serving.emplace_back([srv = s.get()] { srv->Serve(); });
+  struct StopTier {  // also when a step throws
+    std::vector<std::unique_ptr<rtier::RawServer>>& tier;
+    std::vector<std::thread>& serving;
+    ~StopTier() {
+      for (auto& s : tier) s->Stop();
+      for (auto& t : serving) t.join();
+    }
+  } stop_tier{tier, serving};
+
+  auto open = [&](uint64_t cache_pages) {
+    NodeOptions o;
+    o.index_dir = f.index_nopages;  // no page file: only the tier can give a raw vector
+    o.partitions_dir = f.parts;
+    o.num_workers = 2;
+    o.max_nprobe = 64;
+    o.max_rerank = 4096;
+    o.direct_io = false;
+    o.raw_cache_bytes = cache_pages * L.page_size;  // not for a node on the tier: it keeps nothing
+    o.raw_remote = addrs;
+    return NodeEngine::Open(o);
+  };
+  auto local = OpenNode(f, {0, 1, 2, 3}, true);  // the reference: holds every raw vector
+  auto remote = open(4096);
+  remote->LoadGraph(JoinPath(f.index, files::kGraph));
+  for (uint32_t p = 0; p < f.num_parts; ++p)  // the bootstrap reads PQ codes, and no raw vector
+    remote->LoadPartition(p, JoinPath(f.parts, partfiles::SegmentName(p)), PQSource::kIndex);
+  CHECK(remote->raw_remote() && !local->raw_remote());
+  const RawStats rs0 = remote->raw_stats(true);
+  CHECK(rs0.present == 0 && rs0.from_index == 0 && rs0.pending == 0);
+  CHECK(remote->raw_cache_stats().capacity == 0);
+
+  // Without a remote fetcher (no server), a re-ranking fails rather than answer without its vectors.
+  const std::vector<uint32_t> all = {0, 1, 2, 3};
+  CHECK(Throws([&] { SameRerank(f, 0, remote.get(), local.get(), all); }));
+  CHECK(remote->remote_stats().failed == 1);
+  {
+    rtier::NodeServer server(remote.get());  // its remote fetcher: RAW_GET over TCP
+    bool same = true;
+    for (uint32_t qi = 0; qi < f.nq; ++qi) same = SameRerank(f, qi, remote.get(), local.get(), all) && same;
+    CHECK(same);
+    const RemoteStats first = remote->remote_stats();
+    CHECK(first.nodes == 2 && first.calls > 0 && first.vectors > 0 && first.failed == 1);
+    CHECK(first.requests >= first.calls && first.requests <= 2 * first.calls);  // one per tier node asked
+    // Again: nothing was kept, so the tier is asked for every vector again.
+    same = true;
+    for (uint32_t qi = 0; qi < f.nq; ++qi) same = SameRerank(f, qi, remote.get(), local.get(), all) && same;
+    CHECK(same);
+    const RemoteStats second = remote->remote_stats();
+    CHECK(second.calls == 2 * first.calls && second.vectors == 2 * first.vectors &&
+          second.requests == 2 * first.requests);
+    CHECK(remote->raw_stats(true).present == 0 && remote->raw_cache_stats().bytes == 0);  // nothing kept
+
+    // The server's RERANK: the read before it takes a worker, the distances on one.
+    const float* q = &f.queries[0];
+    std::vector<uint32_t> lists(16);
+    const uint32_t nl = local->Navigate(q, 16, 0, lists.data());
+    std::vector<uint32_t> cand(200), want_ids(10);
+    std::vector<float> pqd(200), want_d(10);
+    FilterStats fs;
+    const uint32_t nc = local->Filter(0, q, lists.data(), nullptr, nl, 200, cand.data(), pqd.data(), &fs);
+    RerankStats rst;
+    const uint32_t nw =
+        local->Rerank(0, q, cand.data(), nc, 10, lists.data(), nullptr, nl, want_ids.data(), want_d.data(), &rst);
+    rtier::BodyWriter w;
+    w.Put<uint32_t>(10);
+    w.Put<uint32_t>(nc);
+    w.PutBytes(cand.data(), nc * 4);
+    w.Put<uint32_t>(nl);
+    w.PutBytes(lists.data(), nl * 4);
+    const std::vector<uint32_t> versions(nl, 0);
+    w.PutBytes(versions.data(), nl * 4);
+    w.PutBytes(q, f.dim * sizeof(float));
+    rtier::Frame req;
+    req.type = rtier::kRerank;
+    req.req_id = 1;
+    req.body = w.buf;
+    const rtier::Frame resp = server.Handle(req);
+    CHECK(resp.status == rtier::kOk);
+    if (resp.status == rtier::kOk) {
+      rtier::BodyReader br(resp.body.data(), resp.body.size());
+      const uint32_t cnt = br.Get<uint32_t>();
+      std::vector<uint32_t> got_ids(cnt);
+      std::vector<float> got_d(cnt);
+      std::memcpy(got_ids.data(), br.Bytes(cnt * 4), cnt * 4);
+      std::memcpy(got_d.data(), br.Bytes(cnt * 4), cnt * 4);
+      want_ids.resize(nw);
+      want_d.resize(nw);
+      CHECK(cnt == nw && got_ids == want_ids && got_d == want_d);
+      CHECK(br.Get<uint32_t>() == 0 && br.Get<uint32_t>() == 0);  // no page read here; nothing fetched
+    }
+    const std::string info = [&] {
+      rtier::Frame r2;
+      r2.type = rtier::kInfo;
+      const rtier::Frame got = server.Handle(r2);
+      return std::string(got.body.begin(), got.body.end());
+    }();
+    CHECK(info.find("\"remote\":{\"nodes\":2,") != std::string::npos);
+    const RemoteStats third = remote->remote_stats();
+    CHECK(third.vectors == second.vectors + nc);
+    CHECK(JsonNumber(info.substr(info.find("\"remote\":")), "bytes") == third.vectors * L.vec_bytes);
+
+    // SEARCH_LOCAL re-ranks every candidate: the answer of the node holding the vectors.
+    SearchParams sp;
+    sp.k = 10;
+    sp.nprobe = 16;
+    sp.rerank = 200;
+    sp.rr.heuristic = false;
+    std::vector<uint32_t> a(10), b(10);
+    std::vector<float> da(10), db(10);
+    QueryStats qa, qb;
+    const uint32_t na = remote->SearchLocal(0, q, sp, a.data(), da.data(), &qa);
+    const uint32_t nb = local->SearchLocal(0, q, sp, b.data(), db.data(), &qb);
+    CHECK(na == nb && a == b && da == db);
+    sp.rr.heuristic = true;  // its early stop reads a mini-batch at a time: refused
+    CHECK(Throws([&] { remote->SearchLocal(0, q, sp, a.data(), da.data(), &qa); }));
+
+    // A partition moves to another node of the baseline and back: the first owner's postings name
+    // it when they come back, and it holds none of their vectors -- and needs none.
+    remote->SetNodes(1, {});
+    auto other = open(64);
+    other->SetNodes(2, {});
+    rtier::NodeServer other_server(other.get());
+    StageFrom(f, other.get(), remote.get(), {2});
+    same = true;
+    for (uint32_t qi = 0; qi < f.nq; ++qi) same = SameRerank(f, qi, other.get(), local.get(), {2}) && same;
+    CHECK(same);
+    CHECK(remote->EvictPartition(2));
+    StageFrom(f, remote.get(), other.get(), {2});
+    same = true;
+    for (uint32_t qi = 0; qi < f.nq; ++qi) same = SameRerank(f, qi, remote.get(), local.get(), {2}) && same;
+    CHECK(same);
+    CHECK(other->raw_stats(true).present == 0 && remote->raw_stats(true).present == 0);
+  }
+
+  // What such a node refuses: anything that would bring it raw vectors.
+  std::vector<uint8_t> vec(L.vec_bytes);
+  const uint32_t loc0 = 0, list0 = 0;
+  CHECK(Throws([&] { remote->RawPut(&loc0, 1, vec.data()); }));
+  CHECK(Throws([&] { remote->RawAdd(&loc0, 1, vec.data()); }));
+  CHECK(Throws([&] { remote->RawPull(&loc0, &list0, 1); }));
+  CHECK(Throws([&] { remote->RawMissing({0}); }));
+  CHECK(Throws([&] { remote->RawHeldBy(1); }));
+  CHECK(Throws([&] { remote->SetFetchExtra(4, {}, 0); }));
+  remote->SetFetchExtra(0, {}, 0);  // turning it off is harmless
+
+  // The tier: each node served vectors, a page read at most once per request for those on it.
+  for (uint32_t i = 0; i < 2; ++i) {
+    const std::string ti = tier[i]->InfoJson();
+    const uint64_t vectors = JsonNumber(ti, "vectors"), pages = JsonNumber(ti.substr(ti.find("\"served\"")), "pages");
+    CHECK(vectors > 0 && pages > 0 && pages <= vectors && JsonNumber(ti, "errors") == 0);
+    CHECK(JsonNumber(ti.substr(ti.find("\"served\"")), "bytes") == vectors * L.vec_bytes);
+    CHECK(ti.find("\"role\":\"rawstore\"") != std::string::npos);
+  }
+  // It serves the vectors on its own pages, in the order asked, a vector asked twice twice -- and
+  // refuses a location on the other node's pages, or beyond the page file.
+  uint32_t mine = UINT32_MAX, mine2 = UINT32_MAX, theirs = UINT32_MAX;  // pages of node 0, and of node 1
+  for (uint32_t p = 0; p < L.num_pages; ++p) {
+    if (RemoteNode(p, 2) == 1) {
+      if (theirs == UINT32_MAX) theirs = p;
+    } else if (mine == UINT32_MAX) {
+      mine = p;
+    } else if (mine2 == UINT32_MAX) {
+      mine2 = p;
+    }
+  }
+  CHECK(mine != UINT32_MAX && mine2 != UINT32_MAX && theirs != UINT32_MAX && L.vectors_per_page >= 2);
+  auto get_req = [](const std::vector<uint32_t>& locs) {
+    rtier::BodyWriter gw;
+    gw.Put<uint32_t>(static_cast<uint32_t>(locs.size()));
+    gw.PutBytes(locs.data(), locs.size() * 4);
+    rtier::Frame r;
+    r.type = rtier::kRawGet;
+    r.body = gw.buf;
+    return r;
+  };
+  const uint32_t vpp = L.vectors_per_page;
+  CHECK(tier[0]->Handle(get_req({mine * vpp, theirs * vpp})).status == rtier::kBadRequest);
+  CHECK(tier[0]->Handle(get_req({static_cast<uint32_t>(L.locations())})).status == rtier::kBadRequest);
+  const std::vector<uint32_t> asked = {mine2 * vpp + 1, mine * vpp + 1, mine * vpp, mine2 * vpp + 1};
+  const rtier::Frame got = tier[0]->Handle(get_req(asked));
+  CHECK(got.status == rtier::kOk && got.body.size() == 4 + asked.size() * L.vec_bytes);
+  FILE* pf = std::fopen(page_file.c_str(), "rb");
+  CHECK(pf != nullptr);
+  if (pf && got.status == rtier::kOk) {
+    for (size_t i = 0; i < asked.size(); ++i) {
+      std::vector<uint8_t> want(L.vec_bytes);
+      std::fseek(pf, static_cast<long>(L.offset(asked[i])), SEEK_SET);
+      CHECK(std::fread(want.data(), 1, want.size(), pf) == want.size());
+      CHECK(std::memcmp(got.body.data() + 4 + i * L.vec_bytes, want.data(), L.vec_bytes) == 0);
+    }
+  }
+  if (pf) std::fclose(pf);
+}
+
 int main() {
   const std::vector<std::pair<const char*, std::function<void()>>> tests = {
       {"crc32", TestCrc32},
@@ -4328,6 +4555,7 @@ int main() {
       {"wire", TestWire},
       {"fetch_holds_no_worker", TestFetchHoldsNoWorker},
       {"fetch_cache_bound", TestFetchCacheBound},
+      {"remote_raw_tier", TestRemoteRawTier},
   };
   int failed = 0;
   for (const auto& t : tests) {

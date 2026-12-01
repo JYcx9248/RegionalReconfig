@@ -45,12 +45,20 @@ The experiment is run_local.py's (see its doc) with Hosts, one host per node:
       "Root": "10.0.0.1",                   # the address the nodes reach this machine at
                                             # (default: the one it reaches the first host from)
       "User": "chenxu",                     # SSH login (default: SSH's)
-      "SSHOptions": ["-p", "22222"]         # more ssh options
-    }
+      "SSHOptions": ["-p", "22222"],        # more ssh options
+      "Remote": ["10.0.0.9", ...]           # with "Protocol": "remote": the hosts of the raw-vector
+    }                                       # tier's nodes, s1 on the first, ... (Nodes' format)
 
 Nodes defaults to the number of hosts. A host may run several nodes, each with its own
 directory (WORK_DIR/n1, ...), sharing the machine. This machine may be one of the hosts: as in
 Koala its processes start over SSH too, to itself.
+
+The Remote baseline ("Protocol": "remote", run_local.py's doc) runs its raw-vector tier on the
+hosts of Hosts.Remote, one node each (RemoteNodes, if given, takes the first ones), started over
+SSH before the data nodes, each in WORK_DIR/s<k>. Those hosts get rtier_rawstore, the partitions'
+manifest and the index's page file, which the data nodes' hosts then do without; after the run
+each tier node's stats log comes back here (rawstore-s<k>.jsonl), on this machine's clock, offset
+by the node's own as its READY line gave it.
 
 Every host has this machine's paths: the repository's binaries, the work directory, the index,
 the next generations -- the epoch table names a generation by its directories, and each node
@@ -152,26 +160,31 @@ class Host:
             raise RuntimeError(f"rsync to {self.dest}:{dst_dir} failed ({r.returncode}, see {logf.name})")
 
 
-def hosts_of(cfg: dict) -> list:
-    """The host of each node, n1 first."""
+def hosts_of(cfg: dict) -> tuple:
+    """The host of each node, n1 first, and of each node of the Remote baseline's raw-vector tier,
+    s1 first (Hosts.Remote; none without it). Nodes of one machine, of either kind, share its Host."""
     h = cfg.get("Hosts") or {}
-    entries = h.get("Nodes") or []
+    entries, remote = h.get("Nodes") or [], h.get("Remote") or []
     if not isinstance(entries, list) or not entries:
         sys.exit('Hosts.Nodes: the host of each node, n1 first (a destination, or {"SSH": DEST, "Addr": ADDRESS})')
+    if not isinstance(remote, list):
+        sys.exit("Hosts.Remote: the host of each node of the raw-vector tier, s1 first, as in Hosts.Nodes")
     user, opts = h.get("User"), [str(o) for o in h.get("SSHOptions") or []]
-    out, seen = [], {}
-    for i, e in enumerate(entries):
+    seen = {}
+
+    def host(key: str, i: int, e) -> Host:
         if isinstance(e, str):
             ssh, addr = e, e
         elif isinstance(e, dict) and e.get("SSH") and set(e) <= {"SSH", "Addr"}:
             ssh, addr = e["SSH"], e.get("Addr", e["SSH"])
         else:
-            sys.exit(f'Hosts.Nodes[{i}]: {e!r}: want a destination, or {{"SSH": DEST, "Addr": ADDRESS}}')
-        key = (ssh, addr)
-        if key not in seen:  # the nodes of one host share its Host
-            seen[key] = Host(ssh, str(addr), user, opts)
-        out.append(seen[key])
-    return out
+            sys.exit(f'Hosts.{key}[{i}]: {e!r}: want a destination, or {{"SSH": DEST, "Addr": ADDRESS}}')
+        if (ssh, addr) not in seen:
+            seen[ssh, addr] = Host(ssh, str(addr), user, opts)
+        return seen[ssh, addr]
+
+    return ([host("Nodes", i, e) for i, e in enumerate(entries)],
+            [host("Remote", i, e) for i, e in enumerate(remote)])
 
 
 def root_addr(cfg: dict, hosts: list) -> str:
@@ -258,10 +271,11 @@ def runs_on(arches, cc: int) -> bool:
                for n, k in arches)
 
 
-def preflight(hosts: list, nodes: int, dirs: list, work: str, ebin: str, cfg: dict) -> dict:
-    """Step 1: every host reachable, its directories made and writable, rsync there, the engine
-    runnable on its CPU and GPUs, what an earlier run of this work directory left stopped, and
-    this run's node directories empty of an earlier stats log. Returns each host's GPU table
+def preflight(hosts: list, nodes: int, dirs: list, work: str, ebin: str, cfg: dict, stores: list = ()) -> dict:
+    """Step 1: every host reachable -- the data nodes' and those of the Remote baseline's tier
+    (stores) --, its directories made and writable, rsync there, the engine runnable on its CPU and
+    (a data node's) GPUs, what an earlier run of this work directory left stopped, and this run's
+    node directories empty of an earlier stats log. Returns each data node host's GPU table
     (nvidia-smi), for GPUs."""
     cache = cmake_cache(ebin)
     native = cache.get("FUSION_NATIVE", "").upper() in ("ON", "TRUE", "1")
@@ -272,14 +286,17 @@ def preflight(hosts: list, nodes: int, dirs: list, work: str, ebin: str, cfg: di
     gpu = cfg.get("Backend") == "gpu"
     arches = cuda_arches(ebin, cache) if gpu else None
     # What an earlier run of this work directory left: its nodes' processes (an agent's command
-    # line names its node's directory there, rtier_node's its raw file). The pattern cannot match
-    # the shell that runs pkill with it: that script names no agent's -work and no raw file
-    # (it does name the stats logs), and its own text has [0-9]+ where a node's number would be.
+    # line names its node's directory there, rtier_node's its raw file, rtier_rawstore's its stats
+    # log). The pattern cannot match the shell that runs pkill with it: that script names no
+    # agent's -work, no raw file and no stats log, and its own text has [0-9]+ where a node's
+    # number would be.
     w = "".join(f"[{c}]" if c in ".*+?()|{}$" else ("\\" + c if c in "[]^\\" else c) for c in work)
-    stale = f"-work {w}/n[0-9]+( |$)|{w}/n[0-9]+/raw[.]pages"
+    stale = f"-work {w}/n[0-9]+( |$)|{w}/n[0-9]+/raw[.]pages|{w}/s[0-9]+/stats[.]jsonl"
     node_dirs = {}
     for i, h in enumerate(hosts[:nodes], 1):
         node_dirs.setdefault(h, []).append(os.path.join(work, f"n{i}"))
+    for k, h in enumerate(stores, 1):
+        node_dirs.setdefault(h, []).append(os.path.join(work, f"s{k}"))
 
     def check(h: Host) -> list:
         # The directories copies go to are made by rsync, in their parents (on this machine, the
@@ -330,7 +347,7 @@ def preflight(hosts: list, nodes: int, dirs: list, work: str, ebin: str, cfg: di
         return problems
 
     problems = []
-    distinct = list(dict.fromkeys(hosts[:nodes]))
+    distinct = list(dict.fromkeys(list(hosts[:nodes]) + list(stores)))
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(distinct))) as ex:
         for p in ex.map(check, distinct):
             problems += p
@@ -338,7 +355,7 @@ def preflight(hosts: list, nodes: int, dirs: list, work: str, ebin: str, cfg: di
         sys.exit("hosts:\n  " + "\n  ".join(problems))
     tables = {}
     if gpu:
-        for h in distinct:
+        for h in dict.fromkeys(hosts[:nodes]):  # the tier's nodes use no GPU
             tables[h] = rl.gpu_table(h.ssh_cmd + [h.dest])
             if not tables[h]:
                 log(f"{h.dest}: nvidia-smi lists no GPU")
@@ -400,21 +417,43 @@ def node_files(index: str, parts: str, gens: list, bootstrap: bool, graph: bool,
     return out
 
 
+def tier_files(index: str, parts: str) -> list:
+    """(directory, its files) for a node of the Remote baseline's raw-vector tier: the page file it
+    serves, and the partitions' manifest, which names it and its geometry."""
+    man = rl.read_kv(os.path.join(parts, "manifest.txt"))
+    return [(index, [f"vectors_{man['layout']}.bin"]), (parts, list(NODE_PARTS))]
+
+
 def sync(hosts: list, initial: int, files: list, index: str, parts: str, gens: list, graph: bool,
-         out_dir: str, restored: list, with_pq: list) -> None:
+         out_dir: str, restored: list, with_pq: list, stores: list = (), store_files: list = ()) -> None:
     """Step 3: the copies, at the same paths, to every host in parallel: files (the binaries,
     config.yaml) and what its nodes open (node_files; restored: the initial nodes that start on a
     warmup snapshot, which read no page file; with_pq: those of them that start on its PQ codes
-    too, which read none from the index). A directory a host already sees at that path --
-    this machine itself, under any name, or a file system it shares -- is left alone: a marker
-    file put in it here shows there (Koala's syncRepo skips the local machine by its addresses).
-    rsync copies what changed only, so a host keeps the index from one run to the next."""
+    too, which read none from the index). The hosts of the Remote baseline's tier (stores) get
+    store_files (rtier_rawstore) and tier_files, and its data nodes read no page file. A directory
+    a host already sees at that path -- this machine itself, under any name, or a file system it
+    shares -- is left alone: a marker file put in it here shows there (Koala's syncRepo skips the
+    local machine by its addresses). rsync copies what changed only, so a host keeps the index
+    from one run to the next."""
     bootstrap = set(hosts[:initial])
-    pages = {hosts[i - 1] for i in range(1, initial + 1) if i not in restored}
+    pages = set() if stores else {hosts[i - 1] for i in range(1, initial + 1) if i not in restored}
     pq = {hosts[i - 1] for i in range(1, initial + 1) if i not in with_pq}
-    distinct = list(dict.fromkeys(hosts))
-    plans = {h: [(os.path.dirname(f), [os.path.basename(f)]) for f in files] +
-             node_files(index, parts, gens, h in bootstrap, graph, h in pages, h in pq) for h in distinct}
+    distinct = list(dict.fromkeys(list(hosts) + list(stores)))
+
+    def plan_of(h: Host) -> list:
+        entries = []
+        if h in hosts:
+            entries += [(os.path.dirname(f), [os.path.basename(f)]) for f in files] + \
+                node_files(index, parts, gens, h in bootstrap, graph, h in pages, h in pq)
+        if h in stores:
+            entries += [(os.path.dirname(f), [os.path.basename(f)]) for f in store_files] + tier_files(index, parts)
+        merged = {}  # a host that runs nodes of both kinds gets each file once
+        for d, names in entries:
+            have = merged.setdefault(d, [])
+            have += [n for n in names if n not in have]
+        return list(merged.items())
+
+    plans = {h: plan_of(h) for h in distinct}
     srcs = list(dict.fromkeys(d for plan in plans.values() for d, _ in plan))
     marker = f".rtier-same-{os.urandom(8).hex()}"
     marked = []
@@ -554,7 +593,8 @@ class Procs(rl.Procs):
 def main(cfg_path: str, out_dir: str) -> None:
     cfg, reconfigs = rl.load_config(cfg_path)
     check_cluster_config(cfg)
-    hosts = hosts_of(cfg)
+    hosts, stores = hosts_of(cfg)
+    stores = stores[:rl.remote_tier(cfg)]  # the Remote baseline's raw-vector tier: none without it
     nodes = cfg.get("Nodes", len(hosts))
     if nodes > len(hosts):
         sys.exit(f"Nodes is {nodes}, Hosts.Nodes names {len(hosts)} hosts: one per node")
@@ -580,8 +620,9 @@ def main(cfg_path: str, out_dir: str) -> None:
     rl.record(cfg, out_dir)
 
     # 1. hosts, before the stages: a build can take hours
-    log(f"{nodes} nodes on {len(set(hosts))} hosts, the controller and the load here ({root})")
-    tables = preflight(hosts, nodes, [work, index, parts, gbin, ebin] + gen_dirs, work, ebin, cfg)
+    log(f"{nodes} nodes on {len(set(hosts))} hosts, the controller and the load here ({root})" +
+        (f"; the remote raw-vector tier's {len(stores)} nodes on {len(set(stores))} hosts" if stores else ""))
+    tables = preflight(hosts, nodes, [work, index, parts, gbin, ebin] + gen_dirs, work, ebin, cfg, stores)
     visible = rl.node_gpus(cfg, nodes, lambda i: tables.get(hosts[i - 1], []))
     check_gpus(hosts, visible, tables, ebin)
 
@@ -593,7 +634,8 @@ def main(cfg_path: str, out_dir: str) -> None:
     snap = rl.snapshot_path(cfg, key)
     host_of = {i: hosts[i - 1] for i in range(1, initial + 1)}
     restored, with_pq, manifest = ([], [], None) if warmup else rl.start_on_snapshot(
-        snap, key, host_of, work, required=bool(cfg.get("RequireSnapshot")))
+        snap, key, host_of, work, required=bool(cfg.get("RequireSnapshot")), pq_only=bool(stores))
+    on_snapshot = sorted(set(restored) | set(with_pq))
     ctl_addr = cfg.get("ControllerAddr", f"{root}:7100")
     api_addr = cfg.get("APIAddr", f"{root}:7101")
     values = rl.system_values(cfg, ctl_addr, api_addr, index, parts, work, out_dir)
@@ -602,17 +644,31 @@ def main(cfg_path: str, out_dir: str) -> None:
     values.update(ControllerBulkAddr=f"{root}:0", SampleInterval=cfg.get("SampleInterval", "1s"))
     rl.write_system_config(cfg, values, out_dir)
     bins = [os.path.join(gbin, "rtier-agent"), os.path.join(ebin, "rtier_node")]
+    store_bins = [os.path.join(ebin, "rtier_rawstore")] if stores else []
     sync(hosts, initial, bins + [rl.experiment_config.SYSTEM_CONFIG], index, parts, gens, graph, out_dir, restored,
-         with_pq)
+         with_pq, stores, store_bins)
     check_libraries(hosts, bins)
-    drop_caches(hosts)
+    if stores:
+        check_libraries(stores, store_bins)
+    drop_caches(hosts + stores)
 
     procs = Procs(out_dir)
     results = []
+    tier = []
     try:
-        # 4. controller here, then the nodes in order
+        # 4. controller here, then the remote raw-vector tier (the data nodes are given its
+        # addresses), then the nodes in order
         procs.start("controller", [f"{gbin}/rtier-controller", "-config", rl.experiment_config.SYSTEM_CONFIG])
         api = rl.connect(api_addr, procs)
+        for k, h in enumerate(stores, 1):
+            name, d = f"s{k}", os.path.join(work, f"s{k}")
+            line = procs.start(f"store-{name}", rl.store_command(ebin, index, parts, "0.0.0.0:0", d, k, len(stores),
+                                                                 rl.store_args(cfg, node_args)),
+                               wait_line="READY tcp=", host=h)
+            tier.append(dict(rl.store_ready(name, h.addr, line, d), host=h))
+            log(f"{name} on {h.dest} ({tier[-1]['addr']}) ready")
+        if tier:
+            node_args = node_args + ["--raw-remote", ",".join(t["addr"] for t in tier)]
         addrs = {}
         for i, h in enumerate(hosts, 1):
             name, node_dir = f"n{i}", os.path.join(work, f"n{i}")
@@ -633,10 +689,12 @@ def main(cfg_path: str, out_dir: str) -> None:
             return
         # 5. initial deployment, load, timed reconfigurations
         rl.drive(cfg, reconfigs, api_addr, gbin, gt, out_dir, procs, results, [],
-                 on_deploy=(lambda st: rl.check_restored(st, manifest, restored, snap)) if restored else None)
+                 on_deploy=(lambda st: rl.check_restored(st, manifest, on_snapshot, snap)) if on_snapshot else None)
     finally:
         # 7. clean up, then 6. results
         procs.stop()
+        rl.collect_tier_stats(tier, out_dir, lambda t: t["host"].run(f"cat {shlex.quote(t['stats'])}",
+                                                                     f"{t['name']}: its stats log", timeout=600))
         rl.finish(out_dir)
 
 

@@ -324,7 +324,7 @@ void PeerPool::Give(const std::string& addr, int fd) {
   {
     std::lock_guard<std::mutex> l(mu_);
     auto& idle = idle_[addr];
-    if (idle.size() < kMaxIdlePerPeer) {
+    if (idle.size() < max_idle_) {
       idle.push_back(fd);
       return;
     }
@@ -371,6 +371,68 @@ void PeerPool::RawGet(const std::string& addr, const uint32_t* locs, size_t n, u
   }
 }
 
+void PeerPool::RawGets(const std::vector<fusion::RemoteRequest>& reqs, uint32_t vec_bytes) {
+  // Frames as RawGet's, far below kMaxFrameBytes.
+  const size_t per_frame = std::max<size_t>(1, std::min<size_t>(kMaxRawBatch, (kMaxFrameBytes / 4) / vec_bytes));
+  struct Sent {
+    const fusion::RemoteRequest* r = nullptr;
+    int fd = -1;
+    std::vector<std::pair<uint64_t, size_t>> frames;  // request ID, its first vector
+  };
+  std::vector<Sent> sent;
+  sent.reserve(reqs.size());
+  // Whatever fails, a connection that still owes replies is closed: they would reach its next user.
+  auto fail = [&](const std::string& addr, const std::string& why) {
+    for (const Sent& s : sent)
+      if (s.fd >= 0) ::close(s.fd);
+    throw std::runtime_error("RAW_GET to " + addr + ": " + why);
+  };
+  for (const fusion::RemoteRequest& r : reqs) {
+    sent.push_back({&r, -1, {}});
+    Sent& s = sent.back();
+    try {
+      s.fd = Take(*r.addr);
+      for (size_t done = 0; done < r.n; done += per_frame) {
+        const uint32_t k = static_cast<uint32_t>(std::min(per_frame, r.n - done));
+        Frame req;
+        req.type = kRawGet;
+        req.req_id = next_id_.fetch_add(1);
+        req.body.resize(4 + static_cast<size_t>(k) * 4);
+        std::memcpy(req.body.data(), &k, 4);
+        std::memcpy(req.body.data() + 4, r.locs + done, static_cast<size_t>(k) * 4);
+        WriteFrame(s.fd, req);
+        s.frames.emplace_back(req.req_id, done);
+      }
+    } catch (const std::exception& e) {
+      fail(*r.addr, e.what());
+    }
+  }
+  for (Sent& s : sent) {
+    const std::string& addr = *s.r->addr;
+    for (const auto& [id, first] : s.frames) {
+      const size_t k = std::min(per_frame, s.r->n - first);
+      Frame resp;
+      try {
+        if (!ReadFrame(s.fd, &resp)) throw std::runtime_error("connection closed");
+      } catch (const std::exception& e) {
+        fail(addr, e.what());
+      }
+      if (resp.req_id != id || resp.type != kRawGet || !(resp.flags & kFlagResponse)) fail(addr, "mismatched response");
+      if (resp.status != kOk)
+        fail(addr, fusion::StrFormat("status %u: %s", resp.status,
+                                     std::string(resp.body.begin(), resp.body.end()).c_str()));
+      uint32_t vb = 0;
+      if (resp.body.size() >= 4) std::memcpy(&vb, resp.body.data(), 4);
+      if (vb != vec_bytes || resp.body.size() != 4 + k * vb)
+        fail(addr, fusion::StrFormat("%zu bytes of %u-byte vectors for %zu locations (vectors of %u bytes)",
+                                     resp.body.size(), vb, k, vec_bytes));
+      std::memcpy(s.r->out + first * vec_bytes, resp.body.data() + 4, k * vec_bytes);
+    }
+    Give(addr, s.fd);
+    s.fd = -1;
+  }
+}
+
 // ------------------------------------------------------------------------------ server
 NodeServer::NodeServer(fusion::NodeEngine* engine) : engine_(engine) {
   for (int i = engine->num_workers() - 1; i >= 0; --i) free_workers_.push_back(i);
@@ -379,11 +441,15 @@ NodeServer::NodeServer(fusion::NodeEngine* engine) : engine_(engine) {
     peers_.RawGet(peer, locs, n, vb, out);
     raw_received_.fetch_add(static_cast<uint64_t>(n) * vb, std::memory_order_relaxed);
   });
+  // The Remote baseline's reads (an engine on its own raw store never asks): not raw vectors
+  // brought here (RAW_TRAFFIC), since none is kept.
+  engine->SetRemoteFetcher([this, vb](const std::vector<fusion::RemoteRequest>& reqs) { remote_.RawGets(reqs, vb); });
 }
 
 NodeServer::~NodeServer() {
   Stop();
-  engine_->SetRawFetcher(nullptr);  // peers_ goes away with the server
+  engine_->SetRawFetcher(nullptr);  // peers_ and remote_ go away with the server
+  engine_->SetRemoteFetcher(nullptr);
 }
 
 int NodeServer::ListenTcp(const std::string& host, int port) {
@@ -878,14 +944,24 @@ Frame NodeServer::Handle(const Frame& req, const std::function<void(const Frame&
         std::vector<uint32_t> out_ids(k);
         std::vector<float> out_d(k);
         fusion::RerankStats rs;
-        // The vectors first, holding no worker: Rerank then finds them here.
-        double fetch_us = 0;
-        const uint32_t fetched = e.FetchForRerank(ids.data(), n, lists.data(), versions.data(), nlists, &fetch_us);
-        worker = AcquireWorker(&st);
-        const uint32_t cnt = e.Rerank(worker, q.data(), ids.data(), n, k, lists.data(),
-                                      versions.data(), nlists, out_ids.data(), out_d.data(), &rs);
-        rs.fetched += fetched;
-        rs.fetch_us += fetch_us;
+        uint32_t cnt = 0;
+        if (e.raw_remote()) {
+          // The Remote baseline: the vectors from the remote tier, holding no worker, then their
+          // distances on one.
+          const std::unique_ptr<uint8_t[]> vecs(new uint8_t[static_cast<size_t>(n) * e.vec_bytes()]);
+          e.ReadRemote(ids.data(), n, vecs.get(), &rs);
+          worker = AcquireWorker(&st);
+          cnt = e.RerankVectors(worker, q.data(), ids.data(), vecs.get(), n, k, out_ids.data(), out_d.data(), &rs);
+        } else {
+          // The vectors first, holding no worker: Rerank then finds them here.
+          double fetch_us = 0;
+          const uint32_t fetched = e.FetchForRerank(ids.data(), n, lists.data(), versions.data(), nlists, &fetch_us);
+          worker = AcquireWorker(&st);
+          cnt = e.Rerank(worker, q.data(), ids.data(), n, k, lists.data(), versions.data(), nlists, out_ids.data(),
+                         out_d.data(), &rs);
+          rs.fetched += fetched;
+          rs.fetch_us += fetch_us;
+        }
         w.Put(cnt);
         w.PutBytes(out_ids.data(), cnt * 4);
         w.PutBytes(out_d.data(), cnt * 4);
@@ -1143,7 +1219,8 @@ std::string NodeServer::InfoJson(bool settle) const {
       raw.vec_bytes, u(raw.locations), u(raw.present), u(raw.cached), u(raw.pending), u(raw.from_index),
       u(raw.streamed), u(raw.fetched), u(raw.added), u(raw.fetches), u(raw.skipped), u(raw.served),
       u(raw.restored));
-  s += ",\"fetch\":" + FetchJson() + ",\"raw_cache\":" + RawCacheJson() + ",\"ops\":" + OpsJson() + "}";
+  s += ",\"fetch\":" + FetchJson() + ",\"raw_cache\":" + RawCacheJson() + ",\"remote\":" + RemoteJson() +
+       ",\"ops\":" + OpsJson() + "}";
   return s;
 }
 
@@ -1201,9 +1278,19 @@ std::string NodeServer::RawCacheJson() const {
       u(c.capacity), u(c.bytes), u(c.hits), u(c.misses), u(c.peer_hits), u(c.peer_misses), u(c.evicted), u(c.dropped));
 }
 
+std::string NodeServer::RemoteJson() const {
+  const fusion::RemoteStats m = engine_->remote_stats();
+  auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+  return fusion::StrFormat(
+      "{\"nodes\":%llu,\"calls\":%llu,\"vectors\":%llu,\"requests\":%llu,\"bytes\":%llu,\"us\":%llu,\"failed\":%llu}",
+      u(m.nodes), u(m.calls), u(m.vectors), u(m.requests), u(m.vectors * engine_->vec_bytes()), u(m.us),
+      u(m.failed));
+}
+
 std::string NodeServer::StatsJson() const {
   const fusion::ReadBudgetStats r = engine_->read_budget_stats();
-  return "{\"fetch\":" + FetchJson() + ",\"raw_cache\":" + RawCacheJson() + ",\"ops\":" + OpsJson() +
+  return "{\"fetch\":" + FetchJson() + ",\"raw_cache\":" + RawCacheJson() + ",\"remote\":" + RemoteJson() +
+         ",\"ops\":" + OpsJson() +
          fusion::StrFormat(",\"reads\":{\"budget\":%llu,\"depth\":%u,\"charged\":%llu,\"peer\":%llu,\"wait_us\":%llu}"
                            ",\"raw_bytes\":{\"sent\":%llu,\"received\":%llu}}",
                            static_cast<unsigned long long>(r.reads_per_sec), r.depth,

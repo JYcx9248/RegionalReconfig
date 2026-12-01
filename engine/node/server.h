@@ -30,11 +30,14 @@
 
 namespace rtier {
 
-// Connections to other data nodes, for RAW_GET. Idle connections are kept per address; a
-// request takes one, or opens one, for its duration. Thread-safe.
+// Connections to other data nodes, and to the nodes of the Remote baseline's raw-vector tier, for
+// RAW_GET. Idle connections are kept per address; a request takes one, or opens one, for its
+// duration. Thread-safe.
 class PeerPool {
  public:
-  explicit PeerPool(int timeout_ms = 30000) : timeout_ms_(timeout_ms) {}
+  // max_idle: the idle connections kept per address. A burst opens more, closed again as they
+  // come back -- each one kept is a descriptor here and a thread at the peer.
+  explicit PeerPool(int timeout_ms = 30000, size_t max_idle = 16) : timeout_ms_(timeout_ms), max_idle_(max_idle) {}
   ~PeerPool();
   PeerPool(const PeerPool&) = delete;
   PeerPool& operator=(const PeerPool&) = delete;
@@ -42,16 +45,18 @@ class PeerPool {
   // Fetches n raw vectors (vec_bytes each, in the order of locs) from the data node at addr
   // ("host:port") into out. Throws std::runtime_error on failure.
   void RawGet(const std::string& addr, const uint32_t* locs, size_t n, uint32_t vec_bytes, uint8_t* out);
+  // The Remote baseline: each request's raw vectors (vec_bytes each, in the order of its locs) from
+  // the node of the raw-vector tier at its address into its out (RAW_GET). A connection per
+  // request, and every frame of every request written before any reply is read: the nodes serve
+  // the requests at once, and the call waits for the slowest. Throws std::runtime_error on failure.
+  void RawGets(const std::vector<fusion::RemoteRequest>& reqs, uint32_t vec_bytes);
 
  private:
   int Take(const std::string& addr);
   void Give(const std::string& addr, int fd);
 
-  // Idle connections kept per peer: a burst of fetches opens more, closed again as they come
-  // back -- each one kept is a descriptor here and a thread at the peer.
-  static constexpr size_t kMaxIdlePerPeer = 16;
-
   const int timeout_ms_;
+  const size_t max_idle_;
   std::mutex mu_;
   std::map<std::string, std::vector<int>> idle_;
   std::atomic<uint64_t> next_id_{1};
@@ -98,6 +103,7 @@ class NodeServer {
   std::string GraphJson() const;
   std::string FetchJson() const;
   std::string RawCacheJson() const;  // the read cache (fusion/raw_cache.h): INFO and the stats log
+  std::string RemoteJson() const;    // the Remote baseline's reads (fusion::RemoteStats): both too
 
   fusion::NodeEngine* engine_;
   std::atomic<bool> stop_{false};
@@ -116,6 +122,10 @@ class NodeServer {
   uint64_t next_conn_ = 0;
   OpStats stats_[256];
   PeerPool peers_;  // the engine's raw-vector fetcher (installed by the constructor)
+  // The engine's remote fetcher (the Remote baseline): every re-ranking reads from each node of the
+  // tier, so connections are kept for as many as can be in flight to one -- an aggregator's
+  // NodeConns RERANKs, from each aggregator -- and a busy node opens none per request.
+  PeerPool remote_{30000, 1024};
 };
 
 }  // namespace rtier

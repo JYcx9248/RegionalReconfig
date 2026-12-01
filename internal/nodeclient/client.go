@@ -206,7 +206,23 @@ type Info struct {
 	Raw           RawStats           `json:"raw"`
 	Fetch         FetchStats         `json:"fetch"`
 	RawCache      RawCacheStats      `json:"raw_cache"`
+	Remote        RemoteStats        `json:"remote"`
 	Ops           map[string]OpStats `json:"ops"`
+}
+
+// RemoteStats are the Remote baseline's reads (fusion::RemoteStats; rtier_node --raw-remote): the
+// remote raw-vector tier's Nodes (0: the node reads its own raw store); the re-rankings (Calls) and
+// the raw Vectors they read, every candidate's, none kept; the Requests sent to the tier and the
+// Bytes they brought, and the time the calls waited for them (Us); Failed calls, which count
+// nowhere else.
+type RemoteStats struct {
+	Nodes    uint64 `json:"nodes"`
+	Calls    uint64 `json:"calls"`
+	Vectors  uint64 `json:"vectors"`
+	Requests uint64 `json:"requests"`
+	Bytes    uint64 `json:"bytes"`
+	Us       uint64 `json:"us"`
+	Failed   uint64 `json:"failed"`
 }
 
 // FetchStats are the node's fetches on demand (fusion::FetchStats), of which only the extras
@@ -525,6 +541,48 @@ func (c *Client) info(ctx context.Context, body []byte) (*Info, error) {
 	var in Info
 	if err := json.Unmarshal(b, &in); err != nil {
 		return nil, fmt.Errorf("nodeclient: bad INFO from %s: %w", c.addr, err)
+	}
+	return &in, nil
+}
+
+// StoreInfo is the INFO of a node of the Remote baseline's raw-vector tier (rtier_rawstore): its
+// place in the tier, the page file it serves its shard of, what it served -- vectors, and the pages
+// it read for them, each once per request --, its read cache (in pages) and its device reads.
+type StoreInfo struct {
+	Role           string `json:"role"` // "rawstore"
+	Node           int    `json:"node"`
+	Nodes          int    `json:"nodes"`
+	PagesFile      string `json:"pages_file"`
+	PageSize       uint32 `json:"page_size"`
+	VecBytes       uint32 `json:"vec_bytes"`
+	VectorsPerPage uint32 `json:"vectors_per_page"`
+	NumPages       uint64 `json:"num_pages"`
+	Served         struct {
+		Requests    uint64 `json:"requests"`
+		Vectors     uint64 `json:"vectors"`
+		Pages       uint64 `json:"pages"`
+		Bytes       uint64 `json:"bytes"`
+		Errors      uint64 `json:"errors"`
+		BusyUs      uint64 `json:"busy_us"`
+		Connections uint64 `json:"connections"` // open now
+	} `json:"served"`
+	RawCache RawCacheStats `json:"raw_cache"`
+	Reads    struct {
+		Budget  uint64 `json:"budget"`
+		Charged uint64 `json:"charged"`
+		WaitUs  uint64 `json:"wait_us"`
+	} `json:"reads"`
+}
+
+// StoreInfo is the INFO of the node of the remote raw-vector tier this client talks to.
+func (c *Client) StoreInfo(ctx context.Context) (*StoreInfo, error) {
+	b, err := c.do(ctx, opInfo, 0, nil)
+	if err != nil {
+		return nil, err
+	}
+	var in StoreInfo
+	if err := json.Unmarshal(b, &in); err != nil || in.Role != "rawstore" {
+		return nil, fmt.Errorf("nodeclient: %s is not a node of the remote raw-vector tier (INFO: %v)", c.addr, err)
 	}
 	return &in, nil
 }

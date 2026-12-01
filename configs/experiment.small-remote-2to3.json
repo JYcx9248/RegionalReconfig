@@ -1,0 +1,48 @@
+{
+  "Comment": "The small experiment's 2 -> 3 -> 2 (experiment.small-2to3.json) under the Remote baseline: every raw vector in a tier of two raw-store nodes (s1, s2), from which each re-ranking reads its candidates' vectors, keeping none; no read cache anywhere (the default). Nothing moves but posting lists and PQ codes, and the scale-in drains nothing. A check of the path on one machine, not a measurement.",
+  "WorkDir": "/tmp/rtier-small",
+  "EngineBin": "engine/build",
+  "GoBin": "bin",
+  "Base": "data/small-base.u8bin",
+  "Queries": "data/small-query.u8bin",
+  "GroundTruth": "data/small-gt100.ibin",
+  "Assignment": "data/small-assign.bin",
+  "Protocol": "remote",
+  "RemoteNodes": 2,
+  "Placement": "even",
+  "Strategy": "two-phase",
+  "Backend": "cpu",
+  "Nodes": 3,
+  "InitialNodes": 2,
+  "TransferRateBytesPerSec": 4000000,
+  "MetricsInterval": "500ms",
+  "NodeArgs": [
+    "--workers",
+    "2",
+    "--max-nprobe",
+    "128",
+    "--max-rerank",
+    "1000",
+    "--pq-capacity",
+    "190000"
+  ],
+  "Load": {
+    "K": 10,
+    "NProbe": 64,
+    "N": 200,
+    "Arrivals": "poisson",
+    "Rate": 200,
+    "RateSteps": "20:600",
+    "DurationSeconds": 90
+  },
+  "Reconfigurations": [
+    {
+      "TriggerTimeSeconds": 25,
+      "DataNodes": 3
+    },
+    {
+      "TriggerTimeSeconds": 60,
+      "DataNodes": 2
+    }
+  ]
+}

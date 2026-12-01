@@ -70,9 +70,16 @@ func New(cfg config.Controller) (*Controller, error) {
 		return nil, fmt.Errorf("controller: InitialNodes must be >= 1")
 	}
 	switch cfg.Protocol {
-	case "lazy", "lazy-stream", "copy-then-flip", "stop-and-copy":
+	case "lazy", "lazy-stream", "copy-then-flip", "stop-and-copy", "remote":
 	default:
-		return nil, fmt.Errorf("controller: unknown protocol %q (lazy | lazy-stream | copy-then-flip | stop-and-copy)", cfg.Protocol)
+		return nil, fmt.Errorf("controller: unknown protocol %q (lazy | lazy-stream | copy-then-flip | stop-and-copy | remote)",
+			cfg.Protocol)
+	}
+	// The Remote baseline's data nodes take no raw vector, and an update batch brings its inserts'
+	// to their owners.
+	if cfg.Protocol == "remote" && cfg.AllowUpdates {
+		return nil, fmt.Errorf("controller: protocol remote takes no update batches (AllowUpdates): the remote " +
+			"raw-vector tier serves the index's vectors only")
 	}
 	for key, v := range map[string]string{"GraphPriority": cfg.GraphPriority, "RawPriority": cfg.RawPriority} {
 		switch v {

@@ -17,8 +17,9 @@ all but RUNNER_KEYS, which the runners set from the run itself.
       "BuildArgs": ["--pq-m", "64"],         # fusion_build's flags
       "Nodes", "InitialNodes", "Protocol", "Placement", "StageTimeout", ...,   # config.yaml's keys too
       "Backend", "GPUs", "NodeArgs", "PQCapacity", "FetchCacheShare", "RawCacheShare", ...,
+      "RemoteNodes": 4,                      # with "Protocol": "remote": the raw-vector tier's nodes
       "NodeResources": {...}, "Emulation": {...},
-      "Hosts": {"Nodes": [HOST, {"SSH": DEST, "Addr": ADDRESS}, ...], ...},   # run_cluster.py only
+      "Hosts": {"Nodes": [HOST, {"SSH": DEST, "Addr": ADDRESS}, ...], "Remote": [HOST, ...], ...},   # run_cluster.py only
       "Load": {"Rate", "RateSteps", "Users", "DurationSeconds", ...},
       "Calibrate": {"Rates", "SecondsPerRate"},
       "Updates": {"Headroom", "ListHeadroom", "MaxListLen"},
@@ -59,10 +60,11 @@ SCHEMA = {
     "BuildArgs": None,
     "Nodes": None, "ReadyTimeoutSeconds": None, "PQCapacity": None, "PQHeadroom": None,
     "Backend": None, "GPUs": None, "NodeArgs": None, "FetchCacheShare": None, "RawCacheShare": None,
+    "RemoteNodes": None,
     "NodeResources": {"CPUsPerNode": None, "FirstCPU": None, "MemoryMax": None, "IOReadIOPSMax": None,
                       "IOReadBandwidthMax": None, "ReadIOPSPerNode": None},
     "Emulation": {"Netns": None, "Delay": None, "Rate": None},
-    "Hosts": {"Nodes": "opaque", "Root": None, "User": None, "SSHOptions": None},
+    "Hosts": {"Nodes": "opaque", "Remote": "opaque", "Root": None, "User": None, "SSHOptions": None},
     "Load": {"K": None, "NProbe": None, "N": None, "Arrivals": None, "Rate": None, "RateSteps": None,
              "Users": None, "UserSteps": None, "RetryForSeconds": None, "DurationSeconds": None,
              "WarmupSeconds": None, "DrainSeconds": None},

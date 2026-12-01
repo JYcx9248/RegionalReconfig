@@ -230,6 +230,19 @@ a stream's or a drain's pull) look there first and keep what they read (rtier_no
 --raw-cache-share, fusion/raw_cache.h). A share of the memory the node may use, as
 FetchCacheShare's; none without one (since 2026-12-01: the experiments run without it).
 
+"Protocol": "remote" with "RemoteNodes": 4 runs the Remote baseline (Koala's Remote). Every raw
+vector stays in a separate tier of 4 raw-store nodes, s1 to s4, started before the data nodes:
+rtier_rawstore on the index's page file, node k serving the vectors on its shard of the pages
+(hash(page) mod 4, fusion/raw_remote.h) by location, read as a data node reads its own -- the I/O
+backend, queue depth and direct reads of NodeArgs, ReadIOPSPerNode, a read cache only with
+RawCacheShare. Every data node reads each re-ranking's vectors from the tier (rtier_node
+--raw-remote) and keeps none, not even in a read cache (RawCacheShare does not apply to it): its
+bootstrap reads no page file, and a reconfiguration stages and flips as lazy's but moves none and
+drains nothing. A warmup snapshot gives the data nodes their PQ codes only. Each tier node's stats
+log comes to rawstore-s<k>.jsonl in the results, on the clock of clock.json. No update batch,
+rebuild or warmup run (they give data nodes raw vectors). On a cluster (run_cluster.py), the tier's
+nodes run on the hosts of Hosts.Remote.
+
 Placeholders of decided design questions (see `bin/rtier-client design`) fail with "undecided":
   U5  "Strategy": "two-phase", the default, is the decided one (exactly the single-node
       answer); "proportional-quota" is the placeholder.
@@ -453,6 +466,94 @@ def pq_args(cfg: dict, index: str, parts: str, node_args: list, reconfigs: list,
     log(f"PQ budget: {budget} codes per node, {100 * budget / ids:.0f}% of the ID space: the fullest node names "
         f"{most} vectors ({seen})")
     return ["--pq-capacity", str(budget)]
+
+
+# ------------------------------------------------------------------- the Remote baseline
+
+def remote_tier(cfg: dict) -> int:
+    """How many nodes the Remote baseline's raw-vector tier has: "RemoteNodes", or on a cluster one
+    per Hosts.Remote entry -- at least one with "Protocol": "remote", none without it. Such a run
+    does nothing that would bring its data nodes raw vectors, which they never hold: no update
+    batch, no rebuild, no warmup snapshot (of the nodes' raw vectors)."""
+    hosts = (cfg.get("Hosts") or {}).get("Remote") or []
+    n = cfg.get("RemoteNodes", len(hosts))
+    if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+        sys.exit(f"RemoteNodes is {n!r}: a number of nodes")
+    if hosts and n > len(hosts):
+        sys.exit(f"RemoteNodes is {n}, Hosts.Remote names {len(hosts)} hosts: one per node")
+    if cfg.get("Protocol") != "remote":
+        if n:
+            sys.exit('RemoteNodes and Hosts.Remote are the Remote baseline\'s raw-vector tier: "Protocol": "remote"')
+        return 0
+    if n < 1:
+        sys.exit('"Protocol": "remote" reads every raw vector from a tier of raw-store nodes: "RemoteNodes": N '
+                 "(on a cluster, Hosts.Remote)")
+    if "Updates" in cfg or any("Update" in rc or "Rebuild" in rc for rc in cfg.get("Reconfigurations") or []):
+        sys.exit('"Protocol": "remote" takes no update batch and no rebuild: the tier serves the index\'s vectors, '
+                 "and its data nodes hold none")
+    if cfg.get("Type") == "warmup":
+        sys.exit('A warmup snapshot saves the data nodes\' raw vectors, which "Protocol": "remote" never gives them: '
+                 "make it with another protocol (its PQ codes serve a remote run)")
+    return n
+
+
+def store_args(cfg: dict, node_args: list) -> list:
+    """rtier_rawstore's flags beyond its place in the tier: what a data node reads its own raw
+    vectors with -- the I/O backend, the queue depth and direct reads (NodeArgs), the read budget
+    (ReadIOPSPerNode) -- and the read cache another protocol's data nodes would have (RawCacheShare,
+    none without it). The tier is our raw store as a data node runs it, on machines of its own."""
+    args = []
+    for flag in ("--io", "--io-depth"):
+        v = flag_value(node_args, flag)
+        if v is not None:
+            args += [flag, v]
+    if "--no-direct" in node_args:
+        args.append("--no-direct")
+    res = cfg.get("NodeResources") or {}
+    if res.get("ReadIOPSPerNode"):
+        args += ["--read-iops", str(res["ReadIOPSPerNode"])]
+    if cfg.get("RawCacheShare") is not None:
+        args += ["--raw-cache-share", repr(float(cfg["RawCacheShare"]))]
+    return args
+
+
+def store_command(ebin: str, index: str, parts: str, listen: str, node_dir: str, k: int, n: int, args: list) -> list:
+    """Node k of the tier's n (1-based, as s1, s2, ... are named): the index's page file, its shard of
+    the pages (fusion/raw_remote.h), and its stats log."""
+    return [f"{ebin}/rtier_rawstore", "--index", index, "--partitions", parts, "--node", str(k - 1),
+            "--nodes", str(n), "--listen", listen, "--stats-file", os.path.join(node_dir, "stats.jsonl")] + args
+
+
+def store_ready(name: str, host: str, line: str, node_dir: str) -> dict:
+    """A node of the tier as its READY line ("READY tcp=PORT t=CLOCK") makes it known: its address,
+    and the offset of this machine's monotonic clock from its own, as of the line's arrival -- its
+    stats log goes on this machine's clock (collect_tier_stats), as the controller stamps the data
+    nodes' on arrival."""
+    fields = dict(f.split("=", 1) for f in line.split()[1:] if "=" in f)
+    return {"name": name, "addr": f"{host}:{fields['tcp']}", "offset": time.monotonic() - float(fields["t"]),
+            "stats": os.path.join(node_dir, "stats.jsonl")}
+
+
+def collect_tier_stats(tier: list, out_dir: str, read) -> None:
+    """After the run, each node of the tier's stats log into rawstore-<name>.jsonl in the results,
+    every record's "t" on this machine's clock (the clock of clock.json) and its own as "node_t".
+    read(node) returns the log's text. Apart from the data nodes' stats-<node>.jsonl, whose records
+    say other things."""
+    for t in tier:
+        try:
+            text = read(t)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            log(f"{t['name']}: its stats log could not be read: {e}")
+            continue
+        with open(os.path.join(out_dir, f"rawstore-{t['name']}.jsonl"), "w") as f:
+            for line in text.splitlines():
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue  # a line cut short by the stop
+                rec["node_t"] = rec["t"]
+                rec["t"] = round(rec["t"] + t["offset"], 3)
+                f.write(json.dumps(rec) + "\n")
 
 
 def check_load(cfg: dict) -> None:
@@ -1101,7 +1202,7 @@ def segment(index: str, assignment: str, parts: str, ebin: str) -> None:
 
 
 # The engine's binaries a run uses (its build directory holds CMake's files and the tests too).
-ENGINE_BINS = ("rtier_node", "rtier_segment", "fusion_build", "fusion_gt")
+ENGINE_BINS = ("rtier_node", "rtier_segment", "fusion_build", "fusion_gt", "rtier_rawstore")
 
 
 def engine_sources(ebin: str):
@@ -1272,16 +1373,16 @@ def by_machine(host_of: dict) -> dict:
     return out
 
 
-def find_snapshot(snap: str, key: dict, host_of: dict) -> tuple:
+def find_snapshot(snap: str, key: dict, host_of: dict, raw: bool = True) -> tuple:
     """The nodes (of host_of: node number -> machine) that can start on the snapshot at snap --
-    their machine has its manifest, made of key, and their raw files --, those of them whose PQ
-    codes are there too, the manifest, and the machines that have that manifest."""
+    their machine has its manifest, made of key, and their raw files (unless not raw) --, those of
+    them whose PQ codes are there too, the manifest, and the machines that have that manifest."""
     found, with_pq, manifest, matched = [], [], None, set()
     for h, nodes in by_machine(host_of).items():
         q = shlex.quote
         out = h.run(f"cat {q(os.path.join(snap, 'snapshot.json'))} 2>/dev/null; echo; " +
-                    "; ".join(f"[ -f {q(os.path.join(snap, f'n{i}', f))} ] || echo missing=n{i}"
-                              for i in nodes for f in SNAPSHOT_FILES) + "; " +
+                    "".join(f"[ -f {q(os.path.join(snap, f'n{i}', f))} ] || echo missing=n{i}; "
+                            for i in nodes for f in (SNAPSHOT_FILES if raw else ())) +
                     "; ".join(f"[ -f {q(os.path.join(snap, f'n{i}', SNAPSHOT_PQ))} ] || echo nopq=n{i}"
                               for i in nodes) + "; true",
                     f"{h.dest}: looking for the snapshot")
@@ -1425,14 +1526,19 @@ def check_restored(st: dict, manifest: dict, restored: list, snap: str) -> None:
                                f"for {want}: remove it, or run the warmup again")
 
 
-def start_on_snapshot(snap: str, key: dict, host_of: dict, work: str, required: bool) -> tuple:
+def start_on_snapshot(snap: str, key: dict, host_of: dict, work: str, required: bool, pq_only: bool = False) -> tuple:
     """Before the nodes start: those of host_of (node number -> machine) that can start on the
     warmup snapshot get its raw files (restore_snapshot); returns them, those of them whose PQ
     codes the snapshot has (snapshot_args), and the manifest. The others bootstrap from the
     index's page file -- unless required ("RequireSnapshot"): then a node that cannot start on the
     snapshot stops the run before anything is copied or started (on a cluster its machine would
-    get the whole page file first)."""
-    found, with_pq, manifest, matched = find_snapshot(snap, key, host_of)
+    get the whole page file first). With pq_only (the Remote baseline, whose data nodes hold no raw
+    vector) a node starts on the snapshot's PQ codes alone: nothing is restored, and its raw files
+    need not be there."""
+    found, with_pq, manifest, matched = find_snapshot(snap, key, host_of, raw=not pq_only)
+    if pq_only:
+        found = with_pq
+    needed = (SNAPSHOT_PQ,) if pq_only else SNAPSHOT_FILES
     rest = sorted(set(host_of) - set(found))
     if rest:
         why = []
@@ -1443,10 +1549,15 @@ def start_on_snapshot(snap: str, key: dict, host_of: dict, work: str, required: 
         if required:
             sys.exit(f"RequireSnapshot: no warmup snapshot {snap} to start on for " + "; ".join(why) +
                      f". The machine of each initial node n<i> needs {os.path.join(snap, 'snapshot.json')} and "
-                     f"{snap}/n<i>/ ({', '.join(SNAPSHOT_FILES)}) as the warmup run made them (rsync -aSz keeps "
+                     f"{snap}/n<i>/ ({', '.join(needed)}) as the warmup run made them (rsync -aSz keeps "
                      "raw.pages sparse and its holes off the wire), and the same index and partition files")
         log(f"no warmup snapshot of this index, partitions, placement and {key['initial_nodes']} initial nodes "
             "for " + "; ".join(why) + ': bootstrapped from the index (a run with "Type": "warmup" makes one)')
+    if pq_only:
+        if found:
+            log(", ".join(f"n{i}" for i in found) + f": PQ codes from the warmup snapshot {snap}, no raw vector "
+                "(the Remote baseline's data nodes hold none)")
+        return [], found, manifest
     if found:
         started = time.monotonic()
         restore_snapshot(snap, found, host_of, work)
@@ -1738,8 +1849,9 @@ def finish(out_dir: str) -> None:
 
 
 # The protocols whose rescale returns with every raw vector moved (internal/controller/reconfig.go:
-# rawBeforeFlip, rawStreamAfterFlip); lazy, the default, has new nodes fetch theirs on demand.
-RAW_BEFORE_RETURN = ("copy-then-flip", "stop-and-copy", "lazy-stream")
+# rawBeforeFlip, rawStreamAfterFlip), or with none to move (remote: they are all in its tier);
+# lazy, the default, has new nodes fetch theirs on demand.
+RAW_BEFORE_RETURN = ("copy-then-flip", "stop-and-copy", "lazy-stream", "remote")
 
 
 def load_config(cfg_path: str) -> tuple:
@@ -1756,6 +1868,7 @@ def load_config(cfg_path: str) -> tuple:
         if int(cfg.get("Nodes", 1)) < int(cfg.get("InitialNodes", 1)):
             sys.exit(f"{cfg_path}: Nodes ({cfg.get('Nodes', 1)}) is below InitialNodes "
                      f"({cfg.get('InitialNodes', 1)}): the deployment would wait for nodes that never come")
+    remote_tier(cfg)
     reconfigs = reconfig_requests(cfg)
     if cfg.get("Calibrate") and reconfigs:
         # It measures the cluster the reconfigurations leave: with new nodes still fetching their
@@ -1838,15 +1951,18 @@ def main(cfg_path: str, out_dir: str) -> None:
     table = gpu_table() if gpus else []
     visible = node_gpus(cfg, nodes, lambda i: table)
 
+    tiered = remote_tier(cfg)  # the Remote baseline's raw-vector tier: its nodes, s1, s2, ...
     key = snapshot_key(cfg, index, parts)
     snap = snapshot_path(cfg, key)
     machine = Local()
     here = {i: machine for i in range(1, initial + 1)}  # one machine: one manifest
     restored, with_pq, manifest = ([], [], None) if warmup else start_on_snapshot(
-        snap, key, here, work, required=bool(cfg.get("RequireSnapshot")))
+        snap, key, here, work, required=bool(cfg.get("RequireSnapshot")), pq_only=bool(tiered))
+    on_snapshot = sorted(set(restored) | set(with_pq))
 
     procs = Procs(out_dir)
     results = []
+    tier = []
     sampler = CgroupSampler(os.path.join(out_dir, "cgroups.jsonl"), data_disk(work),
                             {f"n{i + 1}": g for i, g in enumerate(groups)}, gpus) if res else None
     try:
@@ -1862,6 +1978,21 @@ def main(cfg_path: str, out_dir: str) -> None:
         procs.start("controller", [f"{gbin}/rtier-controller", "-config", experiment_config.SYSTEM_CONFIG],
                     prefix=rest_cpus(cfg, nodes))
         api = connect(api_addr, procs)
+
+        # The Remote baseline's tier before the data nodes, which are given its addresses: where the
+        # controller listens, on the bridge with Emulation, which the nodes' namespaces reach.
+        for k in range(1, tiered + 1):
+            name, d = f"s{k}", os.path.join(work, f"s{k}")
+            os.makedirs(d, exist_ok=True)
+            if os.path.exists(os.path.join(d, "stats.jsonl")):
+                os.remove(os.path.join(d, "stats.jsonl"))
+            line = procs.start(f"store-{name}", store_command(ebin, index, parts, f"{ctl_host}:0", d, k, tiered,
+                                                              store_args(cfg, node_args)),
+                               prefix=rest_cpus(cfg, nodes), wait_line="READY tcp=")
+            tier.append(store_ready(name, ctl_host, line, d))
+        if tier:
+            node_args = node_args + ["--raw-remote", ",".join(t["addr"] for t in tier)]
+            log("remote raw-vector tier: " + ", ".join(f"{t['name']} at {t['addr']}" for t in tier))
 
         addrs = {}
         for i in range(1, nodes + 1):
@@ -1895,7 +2026,7 @@ def main(cfg_path: str, out_dir: str) -> None:
             return
         # 4-5. initial deployment, load, timed reconfigurations
         drive(cfg, reconfigs, api_addr, gbin, gt, out_dir, procs, results, rest_cpus(cfg, nodes),
-              on_deploy=(lambda st: check_restored(st, manifest, restored, snap)) if restored else None)
+              on_deploy=(lambda st: check_restored(st, manifest, on_snapshot, snap)) if on_snapshot else None)
     finally:
         # 7. clean up, then 6. results
         procs.stop()
@@ -1903,6 +2034,7 @@ def main(cfg_path: str, out_dir: str) -> None:
             sampler.stop()
         if netns:
             subprocess.run([netns_sh, "down", str(nodes)])
+        collect_tier_stats(tier, out_dir, lambda t: open(t["stats"]).read())
         finish(out_dir)
 
 

@@ -111,15 +111,20 @@ foreach(tool fusion_build fusion_search fusion_gt fusion_selftest rtier_segment)
 endforeach()
 
 # ---------------------------------------------------------------------------
-# rtier data-node service (wire protocol server around fusion::NodeEngine)
+# rtier data-node service (wire protocol server around fusion::NodeEngine), and a node of the
+# Remote baseline's raw-vector tier (a page server on the same wire protocol)
 # ---------------------------------------------------------------------------
-add_library(rtier_node_lib STATIC node/server.cpp)
+add_library(rtier_node_lib STATIC node/server.cpp node/raw_server.cpp)
 target_link_libraries(rtier_node_lib PUBLIC fusion)
 target_compile_options(rtier_node_lib PRIVATE -Wall -Wextra)
 
 add_executable(rtier_node tools/rtier_node.cpp)
 target_link_libraries(rtier_node PRIVATE rtier_node_lib)
 target_compile_options(rtier_node PRIVATE -Wall -Wextra)
+
+add_executable(rtier_rawstore tools/rtier_rawstore.cpp)
+target_link_libraries(rtier_rawstore PRIVATE rtier_node_lib)
+target_compile_options(rtier_rawstore PRIVATE -Wall -Wextra)
 
 # ---------------------------------------------------------------------------
 # Tests

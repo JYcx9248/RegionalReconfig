@@ -72,7 +72,7 @@ RTIER_ENGINE_BIN=$PWD/engine/build go test -race ./...   # go test directly: e2e
 | `internal/query` | selectors (aggregator choice), strategies (`TwoPhase`), wire format |
 | `internal/placement`, `internal/transfer` | placement policies, plans, the rebuild's placement (`affinity.go`); bulk transfer + token bucket |
 | `internal/design` | registry of open design questions (U1–U17) |
-| `engine/` | FusionANNS engine, `NodeEngine`, `rtier_node`, `rtier_segment` (see `engine/README.md`) |
+| `engine/` | FusionANNS engine, `NodeEngine`, `rtier_node`, `rtier_segment`, `rtier_rawstore` (the Remote baseline's raw-vector tier) (see `engine/README.md`) |
 | `test/e2e` | end-to-end tests |
 | `config.yaml` | the system configuration (defaults committed; the runners rewrite it before each run) |
 | `configs/` | experiments (JSON, one file each) |
@@ -128,7 +128,17 @@ RTIER_ENGINE_BIN=$PWD/engine/build go test -race ./...   # go test directly: e2e
   the rescale waits for it. Raw vectors do
   not move with a scale-out: `lazy` fetches one only when a query needs it (below). Baselines:
   `lazy-stream` also streams the rest in after the flip (`StageRaw`; the rescale waits for it),
-  `copy-then-flip` and `stop-and-copy` stream them before the flip (eager). A rescale to a plan
+  `copy-then-flip` and `stop-and-copy` stream them before the flip (eager), and `remote` (Koala's
+  Remote, 2026-12-01) never moves one: they all stay in a tier of raw-store nodes on machines of
+  their own (`rtier_rawstore`, `"RemoteNodes"`, `Hosts.Remote`; page p on node hash(p) mod N,
+  `fusion/raw_remote.h`), served by location (`RAW_GET`) and read as a data node reads its own
+  (whole pages, O_DIRECT, same queue depth, a read cache only if `RawCacheShare` is set). Its data
+  nodes (`rtier_node --raw-remote`) hold none, not even in a read cache (Koala's workers keep nothing
+  they read, and the experiments run without caches, 2026-12-01): a re-ranking reads every candidate's
+  vector from the tier, one request per tier node, all at once, before it takes a worker
+  (`ReadRemote`), so it costs the device reads lazy's would, on a tier node's SSD over the network.
+  Lazy's staging and flip, no drain; no update batch, rebuild or warmup; each tier node's stats in
+  `rawstore-s<k>.jsonl`. A rescale to a plan
   (`rtier-client rescale -plan`) carries out any target placement. The token bucket paces only
   what goes through the agents -- posting lists and PQ codes (data class) and the graph (background);
   raw vectors move data node to data node (`RAW_GET`, `RAW_PULL`), unpaced, unless

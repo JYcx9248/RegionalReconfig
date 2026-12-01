@@ -202,6 +202,11 @@ func checkResidency(t *testing.T, cl *cluster) {
 		}
 		raw := info.Raw
 		switch {
+		case cl.protocol == "remote":
+			if raw.Present != 0 || raw.Cached != 0 || raw.Pending != 0 || raw.Fetched != 0 {
+				t.Errorf("node %d (%s) raw vectors %+v: remote: want none here, every one in the remote tier",
+					ns.ID, ns.Name, raw)
+			}
 		case raw.Present != raw.Restored+raw.FromIndex+raw.Streamed+raw.Fetched:
 			t.Errorf("node %d (%s) raw vectors %+v: want each installed once", ns.ID, ns.Name, raw)
 		case rawComplete(cl.protocol) && (raw.Present != all || raw.Pending != 0):
@@ -216,7 +221,8 @@ func checkResidency(t *testing.T, cl *cluster) {
 
 // rawComplete: whether a protocol leaves every node with all the raw vectors of its partitions.
 // The lazy protocol moves one only when a query needs it (U9); the rest stay with the old owner.
-func rawComplete(protocol string) bool { return protocol != "lazy" }
+// The Remote baseline's nodes hold none (checked on their own).
+func rawComplete(protocol string) bool { return protocol != "lazy" && protocol != "remote" }
 
 // pqExpected is the number of PQ codes a reconfiguration from old to next has to pull: for each
 // node, the vectors named by its new partitions that no partition it has ever owned named (it
@@ -329,6 +335,10 @@ func reconfigure(t *testing.T, cl *cluster, req protocol.RescaleReq) *protocol.R
 	} else if streamed+fetched != uint64(want) || uint64(out.RawVectors+out.DrainVectors) < streamed {
 		t.Errorf("%s installed %d raw vectors (%d streamed, reply received %d, drained %d; %d fetched), want %d",
 			what, streamed+fetched, streamed, out.RawVectors, out.DrainVectors, fetched, want)
+	}
+	if out.Protocol == "remote" && (streamed != 0 || fetched != 0 || out.RawVectors != 0 || out.DrainVectors != 0) {
+		t.Errorf("%s (remote): %d raw vectors streamed and %d fetched (reply: %d streamed, %d drained): want none moved",
+			what, streamed, fetched, out.RawVectors, out.DrainVectors)
 	}
 	if out.Protocol != "lazy" && out.Protocol != "lazy-stream" && (fetched != 0 || uint64(out.RawVectors+out.DrainVectors) != streamed) {
 		t.Errorf("protocol %s: %d raw vectors fetched on demand, %d of %d streamed installed: want every one "+

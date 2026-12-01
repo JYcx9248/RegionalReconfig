@@ -285,7 +285,10 @@ var Open = map[string]Question{
 			"also streams the rest in after the flip (StageRaw at RawPriority; RAW_MISSING " +
 			"lists each missing vector once with its holder, as a stream pulled as it arrives; " +
 			"the rescale waits for it); " +
-			"\"copy-then-flip\" streams before the flip, \"stop-and-copy\" while paused. Decided " +
+			"\"copy-then-flip\" streams before the flip, \"stop-and-copy\" while paused; " +
+			"\"remote\" (Koala's Remote, 2026-12-01) moves none: every raw vector stays in a tier " +
+			"of raw-store nodes of its own (rtier_rawstore, sharded by page), from which every " +
+			"re-ranking reads its candidates' and keeps none (rtier_node --raw-remote). Decided " +
 			"(2026-10-16): the fetch stays on the query path -- taking it off (re-ranking a " +
 			"missing candidate at its holder, fetching in the background) is not a goal -- and " +
 			"the queries' locality is taken as given (U11). Decided (2026-10-20): a fetch brings " +

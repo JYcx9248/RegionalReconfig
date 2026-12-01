@@ -20,7 +20,9 @@
 //     from the holder each posting records -- the rest stay where they are, since no node drops a
 //     vector it has held (the lazy-stream baseline streams them in too: RawMissing, RawPull).
 //     There is no vector -> page map: the posting lists carry each vector's location and the
-//     node that holds it (its holder: this node, or a peer), so a missing vector is one hop away;
+//     node that holds it (its holder: this node, or a peer), so a missing vector is one hop away.
+//     A node of the Remote baseline (NodeOptions::raw_remote) holds none: it reads every one a
+//     re-ranking needs from the remote raw-vector tier (fusion/raw_remote.h) and keeps none;
 //   * the query pipeline is exposed as primitives, so that the Go aggregator can spread one
 //     query over several nodes:
 //       Navigate    navigation graph -> the query's top-m list IDs        (needs the graph)
@@ -115,6 +117,13 @@ struct NodeOptions {
   // hold, 0 = none. rtier_node sizes it as a share of the memory the node may use, none unless
   // told (--raw-cache-share, an experiment's "RawCacheShare").
   uint64_t raw_cache_bytes = 0;
+  // The Remote baseline (protocol "remote"): the nodes of the remote raw-vector tier
+  // (rtier_rawstore), in the order fusion/raw_remote.h numbers them. Every raw vector a
+  // re-ranking needs is read from there, by location, and none is kept on this node, not even in
+  // a read cache (raw_cache_bytes does not apply): a bootstrap copies none from the index's page
+  // file, which the node never opens, and no posting names a holder. Such a node takes no raw
+  // vectors (streams, drains, inserts). Empty: the node's own raw store.
+  std::vector<std::string> raw_remote;
   // Longest posting list a request may gather (0 = the manifest's): inserts make lists longer,
   // and without max_candidates the filter's candidate buffers are sized by it.
   uint32_t max_list_len = 0;
@@ -218,6 +227,30 @@ using RawPutResult = PQPutResult;
 // RAW_GET).
 using RawFetcher = std::function<void(const std::string& peer, const uint32_t* locs, size_t n,
                                       uint8_t* out)>;
+
+// The Remote baseline (NodeOptions::raw_remote): a request to a node of the remote raw-vector tier
+// at addr, for the n raw vectors at locs, into out (vec_bytes each, in order).
+struct RemoteRequest {
+  const std::string* addr = nullptr;
+  const uint32_t* locs = nullptr;
+  size_t n = 0;
+  uint8_t* out = nullptr;
+};
+// Sends the requests of one re-ranking, at most one per node, every one before it waits for any
+// reply, so that the re-ranking waits for its slowest node rather than for their sum; throws on
+// any failure. The node server installs one (the tier's RAW_GET).
+using RemoteFetcher = std::function<void(const std::vector<RemoteRequest>& reqs)>;
+
+// The Remote baseline's reads (NodeOptions::raw_remote), cumulative; a call that failed counts in
+// failed alone.
+struct RemoteStats {
+  uint64_t nodes = 0;     // the remote tier's nodes (0: the node reads its own raw store)
+  uint64_t calls = 0;     // re-rankings (RERANK, SEARCH_LOCAL)
+  uint64_t vectors = 0;   // the raw vectors they read: their candidates'
+  uint64_t requests = 0;  // requests sent to the tier's nodes
+  uint64_t us = 0;        // time the calls waited for them
+  uint64_t failed = 0;    // calls whose requests failed
+};
 
 // Raw-vector locations held by one node, each with a posting list here that names it
 // (parallel arrays).
@@ -547,6 +580,11 @@ class NodeEngine {
   virtual RawCacheStats raw_cache_stats() const = 0;      // zeros without a read cache
   // How the node fetches raw vectors on demand (without one it cannot).
   virtual void SetRawFetcher(RawFetcher fetcher) = 0;
+  // The Remote baseline: how the node reads raw vectors from the remote tier (without one it
+  // cannot), whether it reads them from there (NodeOptions::raw_remote), and its reads.
+  virtual void SetRemoteFetcher(RemoteFetcher fetcher) = 0;
+  virtual bool raw_remote() const = 0;
+  virtual RemoteStats remote_stats() const = 0;
 
   // Primitives. `query` points to dim() elements of dtype(). Worker `w` must be used by one
   // thread at a time. ef = 0 means 2 * nprobe (as in fusion::Engine). Navigate searches the
@@ -577,6 +615,19 @@ class NodeEngine {
   // many vectors it installed; *fetch_us (may be null) gets the time it waited.
   virtual uint32_t FetchForRerank(const uint32_t* ids, uint32_t n, const uint32_t* lists,
                                   const uint32_t* versions, uint32_t nlists, double* fetch_us) = 0;
+  // The Remote baseline's re-ranking (NodeOptions::raw_remote), in the two steps the server runs.
+  // ReadRemote, holding no engine worker -- a read that waits for the network must not keep one
+  // from the node's FILTERs, as a fetch does not -- copies the raw vectors of ids (vec_bytes()
+  // each, in order) into vecs, from the nodes of the remote tier that hold their pages, one
+  // request per node, all at once (RawMissingError if one fails); it keeps none. RerankVectors, on
+  // worker w, keeps the k best of them by exact distance: the answer Rerank gives a node holding
+  // them (fixed n, (distance, id) order). Every ID must be named by a partition loaded here
+  // (NotResidentError). They add to *st: ReadRemote its wait for the tier (io_us; the node reads
+  // no page itself, pages_read), RerankVectors the candidates (reranked). In this mode Rerank and
+  // SearchLocal run both steps on their worker.
+  virtual void ReadRemote(const uint32_t* ids, uint32_t n, uint8_t* vecs, RerankStats* st) = 0;
+  virtual uint32_t RerankVectors(int w, const void* query, const uint32_t* ids, const uint8_t* vecs, uint32_t n,
+                                 uint32_t k, uint32_t* out_ids, float* out_dists, RerankStats* st) = 0;
   // The posting lists the index's build would have given each of n vectors (`vecs`, dim()
   // elements of dtype() each), and their PQ codes: the routing of inserted vectors (U14), by
   // the build's own rule and parameters (index meta: replicas, closure_eps, the assignment's
