@@ -135,9 +135,9 @@
 //
 // A streamed reply comes as frames of the same request ID, every one but the last flagged more,
 // each with at most about kStreamBatch entries: the node sends a frame when it is full, when its
-// first entry has waited kStreamLingerMs (a slow listing still feeds the requester, which pulls
-// what a frame names as it arrives), and the last one when the listing is done. An error frame
-// ends the stream.
+// first entry has waited kStreamLingerMs (a slow listing still feeds the requester: the agent
+// pulls the PQ codes a frame names as it arrives, and raw vectors once their listing is in, by
+// location), and the last one when the listing is done. An error frame ends the stream.
 //
 //   SET_NODES       u16 self, u16 pad, u32 n,                 -> -
 //                   (u16 id, u16 pad, str addr)[n]

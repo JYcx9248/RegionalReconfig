@@ -132,8 +132,8 @@ func New(cfg config.Agent, opts Options) (*Agent, error) {
 		}
 	}
 	// A listing (PQ_MISSING, RAW_MISSING, RAW_HELD_BY) holds one connection to the data node for
-	// as long as it streams, and the pulls it feeds need another for their PQ_PUT or RAW_PULL:
-	// with a single slot the two would wait for each other until a timeout.
+	// as long as it streams, and the pulls a PQ listing feeds meanwhile need another for their
+	// PQ_PUT: with a single slot the two would wait for each other until a timeout.
 	if cfg.NodeConns < 2 {
 		return nil, fmt.Errorf("agent: NodeConns is %d: at least 2", cfg.NodeConns)
 	}

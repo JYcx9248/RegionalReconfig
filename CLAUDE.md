@@ -145,8 +145,23 @@ RTIER_ENGINE_BIN=$PWD/engine/build go test -race ./...   # go test directly: e2e
   `RawPath: agent` (then at `RawPriority`, U8).
 - **Listings stream** (`PQ_MISSING`, `RAW_MISSING`, `RAW_HELD_BY`; `engine/node/stream.h`): the
   node lists what it lacks, each entry once, in frames of about 1M entries, each sent when full,
-  when its first entry has waited 100 ms, or as the last; the agent pulls what a frame names as
-  it arrives, several requests in flight per source (`pullMissingPQ`, `rawPuller`).
+  when its first entry has waited 100 ms, or as the last; the agent pulls the PQ codes a frame
+  names as it arrives, several requests in flight per source (`pullMissingPQ`). Raw vectors (a
+  stream, a drain) it pulls once their listing is in: each holder's in the order of their
+  locations in the page file, every page in one request (`rawPuller`, 2026-12-02; the listing is
+  kept in ranges of 65,536 pages, each sorted when its turn comes), and the node writes a page
+  that holds nothing yet whole, adjacent such pages in one buffered write
+  (`RawStore::PutBuffered`). In the listing's order, list by list, a 1 MB request was 256 writes
+  of a page, each taking the file's inode lock against the kernel's writeback: a new node spent
+  a third of its CPU spinning on that lock, its SSD a quarter busy. Wikipedia 4 -> 8 without load
+  on c240g5: the copy takes 141 s instead of 234 s (88-116 MB/s a new node instead of 53-73);
+  O_DIRECT writes of the runs gain nothing, since a write into the sparse file allocates its
+  blocks either way (`results/bulk-write-2026-12-01`). Under load (4 -> 8 at 90 s, one run each,
+  2026-12-02, `results/cloudlab-gpu/2026-12-02`): copy-then-flip flips 138 s after the trigger on
+  Wikipedia (220-225 s before), 894 s on Amazon 300M (1,541-1,723 s) and 1,088 s on SPACEV-1B
+  (1,907-2,043 s), every answer the same. A copy counts as done when its last write returns (user,
+  2026-12-02), as in every run before: its last pages can still be in the page cache then (Amazon
+  300M: minutes of writeback after the flip).
 - **PQ codes** are stored per node, once per vector, with a cache of codes of partitions that
   moved away (`engine/include/fusion/pq_store.h`). A resident partition references each code
   once; a load takes its distinct vectors' references under the store's lock and does the

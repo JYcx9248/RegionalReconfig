@@ -164,10 +164,18 @@ never touch the page cache: buffered writes of single vectors made the kernel re
 page synchronously under the file's inode lock, which the queries' direct reads of the same file
 then waited for, and left dirty pages that a direct read had to write back first (with a slow
 writer a lazy scale-out ran below capacity for minutes after its warm-up;
-`results/bigann10m-spatial-scaleout/lazy-diag`). Bulk installs -- bootstrap and streams, sorted
-batches that fill a page over several requests -- stay buffered: the page cache combines them per
-page, where whole-page writes made a 64 KB stream request take 3.5-4.6 ms and bootstrap three
-times longer. The lazy-stream baseline also streams the rest in: `RAW_MISSING` lists each missing
+`results/bigann10m-spatial-scaleout/lazy-diag`). Bulk installs -- bootstrap and streams -- stay buffered. A
+bootstrap's batches fill a page over several requests: the page cache combines them per page, where
+whole-page direct writes made bootstrap three times longer. A stream's pages come whole and in the
+file's order (the agent pulls a holder's vectors by location, a page in one request,
+`rawPuller`), and `PutBuffered` writes a page that holds nothing yet whole, adjacent such pages in
+one `pwrite` (2026-12-02): every buffered write takes the file's inode lock, which the kernel's
+writeback holds while it allocates blocks, and a write per page left a new node spinning on that
+lock for a third of its CPU time with its SSD a quarter busy (c240g5, XFS: an unloaded Wikipedia
+4 -> 8 copy 234 s, 199 s in location order, 141 s with the runs; `results/bulk-write-2026-12-01`).
+Direct writes of the runs gain nothing there: a write into the sparse file allocates its blocks
+either way, in the writer's thread instead of the writeback's, at several times the cost where the
+file system's free space is fragmented. The lazy-stream baseline also streams the rest in: `RAW_MISSING` lists each missing
 vector once, grouped by the holder a posting records, and `RAW_PULL` has the data node fetch them
 from those holders and install them as a stream's batch (or the agents carry them: the holder's
 `RAW_GET` over the bulk channel, `RAW_PUT`, with `RAW_CHECK` before each batch dropping what

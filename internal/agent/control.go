@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -308,8 +309,8 @@ func (a *Agent) fetchSegments(ctx context.Context, src protocol.Source) (int64, 
 const maxPQRounds = 3
 
 // A raw-vector stream (StageRaw: copy-then-flip's copy, lazy-stream's stream; DrainRaw's pulls
-// too) splits each source's sorted locations into RawStreams contiguous ranges pulled
-// concurrently, each with one request of about RawBatchBytes in flight. On the lab server (4 KB vectors, 2 sources,
+// too) pulls each source's vectors in the order of their locations (rawPuller), RawStreams
+// requests of about RawBatchBytes in flight per source. On the lab server (4 KB vectors, 2 sources,
 // light load) the agent path moved 148 MB/s with one 64 KB request per source -- the stream as it
 // was, ~3.3 ms a request whatever reads the sources had to spare -- 162 with one 1 MiB request,
 // 272 with two and 406 with four. On BIGANN's 128-byte vectors locally more than one did not
@@ -341,22 +342,17 @@ func (a *Agent) rawViaNode() bool {
 }
 
 // pullRawViaNode has the data node pull locs (lists[i] names locs[i]) from the holders its
-// postings in those lists record, batch locations a request; Stats counts the vectors it
-// installed (those it held already, fetched by queries meanwhile, are skipped by the node
-// itself).
-func (a *Agent) pullRawViaNode(ctx context.Context, locs, lists []uint32, batch, vecBytes int) (transfer.Stats, error) {
+// postings in those lists record, in one request (the puller cut it: a second cut would part a
+// page's vectors); Stats counts the vectors it installed (those it held already, fetched by
+// queries meanwhile, are skipped by the node itself).
+func (a *Agent) pullRawViaNode(ctx context.Context, locs, lists []uint32, vecBytes int) (transfer.Stats, error) {
 	start := time.Now()
-	var st transfer.Stats
-	for lo := 0; lo < len(locs); lo += batch {
-		hi := min(lo+batch, len(locs))
-		pctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		installed, _, err := a.localBulk.RawPull(pctx, locs[lo:hi], lists[lo:hi])
-		cancel()
-		st.Vectors += int64(installed)
-		st.Bytes += int64(installed) * int64(vecBytes)
-		if err != nil {
-			return st, err
-		}
+	pctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	installed, _, err := a.localBulk.RawPull(pctx, locs, lists)
+	st := transfer.Stats{Vectors: int64(installed), Bytes: int64(installed) * int64(vecBytes)}
+	if err != nil {
+		return st, err
 	}
 	st.Elapsed = time.Since(start)
 	return st, nil
@@ -715,11 +711,12 @@ func parallelLimit(ctx context.Context, n, limit int, fn func(ctx context.Contex
 // data node lacks -- the lazy half of a migration (U9). Until a vector arrives, a query that
 // needs it has the data node fetch it from its holder on demand. The data node lists every
 // missing vector once, with the node its postings say holds it, as a stream (RAW_MISSING), and
-// each holder's vectors are pulled as their batches arrive (rawPuller); before each request the
-// node checks again what it still lacks, so that a vector a query fetched meanwhile is not sent
-// again (only the requests in flight can still bring one twice). On the agent path the pulls run
-// at the requested class on the holders' buckets (background by default: after the flip, the
-// stream takes only the bandwidth nothing else needs); the node path has no bucket and no class.
+// once the listing is in, each holder's vectors are pulled in the order of their locations
+// (rawPuller); before each request the node checks again what it still lacks, so that a vector a
+// query fetched meanwhile is not sent again (only the requests in flight can still bring one
+// twice). On the agent path the pulls run at the requested class on the holders' buckets
+// (background by default: after the flip, the stream takes only the bandwidth nothing else
+// needs); the node path has no bucket and no class.
 func (a *Agent) handleStageRaw(ctx context.Context, body json.RawMessage) (any, error) {
 	req, err := ctrl.Decode[protocol.StageRawReq](body)
 	if err != nil {
@@ -751,21 +748,19 @@ func (a *Agent) handleStageRaw(ctx context.Context, body json.RawMessage) (any, 
 	if err != nil {
 		return nil, err
 	}
-	lerr := a.localBulk.RawMissing(p.ctx, parts, func(groups []nodeclient.RawRefs) error {
+	if err := a.localBulk.RawMissing(p.ctx, parts, func(groups []nodeclient.RawRefs) error {
 		for _, g := range groups {
-			if err := p.add(g); err != nil {
-				return err
-			}
+			p.add(g)
 		}
 		return nil
-	})
+	}); err != nil {
+		p.cancel()
+		return nil, fmt.Errorf("listing the raw vectors to fetch: %w", err)
+	}
 	reply, err := p.wait()
 	reply.Seconds = time.Since(start).Seconds()
 	if err != nil {
 		return nil, err
-	}
-	if lerr != nil {
-		return nil, fmt.Errorf("listing the raw vectors to fetch: %w", lerr)
 	}
 	return reply, nil
 }
@@ -800,14 +795,18 @@ func (a *Agent) handleDrainRaw(ctx context.Context, body json.RawMessage) (any, 
 		if err != nil {
 			return nil, err
 		}
-		repointed, lerr := a.localBulk.RawHeldBy(p.ctx, uint16(from), p.add)
+		repointed, err := a.localBulk.RawHeldBy(p.ctx, uint16(from), func(m nodeclient.RawRefs) error {
+			p.add(m)
+			return nil
+		})
+		if err != nil {
+			p.cancel()
+			return nil, fmt.Errorf("draining node %d: %w", from, err)
+		}
 		st, err := p.wait()
 		reply.Repointed += int64(repointed)
 		reply.RawVectors += st.RawVectors
 		reply.RawBytes += st.RawBytes
-		if err == nil {
-			err = lerr
-		}
 		if err != nil {
 			return nil, fmt.Errorf("draining node %d: %w", from, err)
 		}
@@ -848,27 +847,46 @@ func (a *Agent) handleFetchExtra(ctx context.Context, body json.RawMessage) (any
 	return struct{}{}, a.localBulk.FetchExtra(ctx, uint32(req.Extra), uint32(req.Refill), from)
 }
 
-// rawPuller brings raw vectors into the data node as their listing streams in (RAW_MISSING,
-// RAW_HELD_BY), in requests of about RawBatchBytes, RawStreams at once per holder: data node to
-// data node (RAW_PULL: the data node asks the holders its postings record), or through the agents
-// (PULL_RAW from the holder's bulk port, at class on its bucket). The listing names every vector
-// once, so none comes twice -- but for one a query fetches while its request is in flight, which
-// is why a request is kept to a fraction of a second at the paced rates, and still large enough
-// to amortize the round trip and the check before it.
+// rawPuller brings raw vectors into the data node once their listing (RAW_MISSING, RAW_HELD_BY)
+// is in: each holder's in the order of their locations, in requests of about RawBatchBytes,
+// RawStreams at once per holder, data node to data node (RAW_PULL: the data node asks the holders
+// its postings record) or through the agents (PULL_RAW from the holder's bulk port, at class on
+// its bucket).
+//
+// The order is for the disk the vectors are written to. A listing names them list by list, each
+// at the first posting that names it, and a partition's postings name vectors all over the page
+// file (its lists' replicas lie in other lists' buckets). Pulled in that order, a page that holds
+// several vectors comes in several requests (2.9 on Amazon 300M, 8.6 on SPACEV-1B) and a
+// request writes runs of 1.2 adjacent pages; by location every page comes whole, in one request,
+// next to its neighbours (runs of 3-5 pages), so the file system allocates and writes them
+// together (results/bulk-write-2026-12-01). Until 2026-10-21 the node sorted the whole listing
+// itself, in one frame; streaming it gave the order up, and this brings it back at 8 to 12 bytes
+// a listed vector until its range is pulled.
+//
+// The listing is kept in ranges of the raw file, rawRangePages pages each, and a range is sorted
+// when its turn comes, beside the pulls: sorting all of it first would hold them back (25 s on
+// a laptop's core for the 149M vectors a new node lists on SPACEV-1B).
+//
+// The listing names every vector once, so none comes twice -- but for one a query fetches while
+// its request is in flight, which is why a request is kept to a fraction of a second at the
+// paced rates, and still large enough to amortize the round trip and the check before it.
 type rawPuller struct {
 	a                 *Agent
 	ctx               context.Context
 	cancel            context.CancelFunc
 	class             transfer.Class
 	viaNode           bool
-	batch             int // locations per request
+	batch             int    // locations per request
+	perPage           uint64 // locations per page of the raw file
 	vecBytes, streams int
+	start             time.Time
 
-	mu     sync.Mutex
-	queues map[uint16]chan nodeclient.RawRefs
-	wg     sync.WaitGroup
-	reply  protocol.StageReply
-	first  error
+	// By holder, then by range of the raw file, as listed: a location << 32 | a list that names it.
+	listed map[uint16][][]uint64
+
+	mu    sync.Mutex
+	reply protocol.StageReply
+	first error
 }
 
 func (a *Agent) newRawPuller(ctx context.Context, class transfer.Class) (*rawPuller, error) {
@@ -893,42 +911,78 @@ func (a *Agent) newRawPuller(ctx context.Context, class transfer.Class) (*rawPul
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	return &rawPuller{a: a, ctx: ctx, cancel: cancel, class: class, viaNode: viaNode, batch: batch,
-		vecBytes: vecBytes, streams: streams, queues: map[uint16]chan nodeclient.RawRefs{}}, nil
+		perPage: max(1, a.manifest.Load().VectorsPerPage), vecBytes: vecBytes, streams: streams,
+		start: time.Now(), listed: map[uint16][][]uint64{}}, nil
 }
 
-// add queues the vectors of g for their holder's pulls, a request at a time; it waits while
-// they are behind, so the slowest holder paces the listing, and fails once a pull has failed.
-func (p *rawPuller) add(g nodeclient.RawRefs) error {
-	q := p.queue(g.Holder)
-	for lo := 0; lo < len(g.Locs); lo += p.batch {
-		hi := min(lo+p.batch, len(g.Locs))
+// rawRangePages is how many pages of the raw file a range of a puller's listing covers.
+const rawRangePages = 1 << 16
+
+// add takes a frame of the listing: g's vectors, to pull from their holder (wait). The listing
+// calls it from one goroutine.
+func (p *rawPuller) add(g nodeclient.RawRefs) {
+	ranges := p.listed[g.Holder]
+	for i, loc := range g.Locs {
+		r := int(uint64(loc) / p.perPage / rawRangePages)
+		for r >= len(ranges) {
+			ranges = append(ranges, nil)
+		}
+		ranges[r] = append(ranges[r], uint64(loc)<<32|uint64(g.Lists[i]))
+	}
+	p.listed[g.Holder] = ranges
+}
+
+// eachRawRequest cuts a holder's listing (ranges, in the file's order, each as listed) into
+// requests in the order of the locations and hands them to send until it returns false. A
+// request ends after batch locations, and then at the end of the page the last of them is on,
+// since a page that two requests shared would be written twice; a range's last request ends
+// with the range, which ends with a page. A range is sorted in place when it is reached and
+// dropped when it is sent.
+func eachRawRequest(ranges [][]uint64, batch int, perPage uint64, send func(locs, lists []uint32) bool) {
+	for r, keys := range ranges {
+		slices.Sort(keys)
+		for lo := 0; lo < len(keys); {
+			hi := min(lo+batch, len(keys))
+			for hi < len(keys) && (keys[hi]>>32)/perPage == (keys[hi-1]>>32)/perPage {
+				hi++
+			}
+			locs, lists := make([]uint32, hi-lo), make([]uint32, hi-lo)
+			for i, k := range keys[lo:hi] {
+				locs[i], lists[i] = uint32(k>>32), uint32(k)
+			}
+			if !send(locs, lists) {
+				return
+			}
+			lo = hi
+		}
+		ranges[r] = nil
+	}
+}
+
+// pullFrom pulls a holder's listing from it, streams requests in flight.
+func (p *rawPuller) pullFrom(holder uint16, ranges [][]uint64) {
+	q := make(chan nodeclient.RawRefs)
+	var wg sync.WaitGroup
+	for range p.streams {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p.run(q)
+		}()
+	}
+	eachRawRequest(ranges, p.batch, p.perPage, func(locs, lists []uint32) bool {
 		select {
-		case q <- nodeclient.RawRefs{Holder: g.Holder, Locs: g.Locs[lo:hi], Lists: g.Lists[lo:hi]}:
-		case <-p.ctx.Done():
-			return p.failure()
+		case q <- nodeclient.RawRefs{Holder: holder, Locs: locs, Lists: lists}:
+			return true
+		case <-p.ctx.Done(): // a pull failed, or the step's time is up
+			return false
 		}
-	}
-	return nil
-}
-
-// queue is holder's queue, with its pulls started on first use.
-func (p *rawPuller) queue(holder uint16) chan nodeclient.RawRefs {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	q, ok := p.queues[holder]
-	if !ok {
-		q = make(chan nodeclient.RawRefs, p.streams)
-		p.queues[holder] = q
-		for range p.streams {
-			p.wg.Add(1)
-			go p.run(q)
-		}
-	}
-	return q
+	})
+	close(q)
+	wg.Wait()
 }
 
 func (p *rawPuller) run(q chan nodeclient.RawRefs) {
-	defer p.wg.Done()
 	var pl *transfer.Puller // the agent path: this worker's connection to the holder, kept across its requests
 	defer func() {
 		if pl != nil {
@@ -943,7 +997,7 @@ func (p *rawPuller) run(q chan nodeclient.RawRefs) {
 		var err error
 		switch {
 		case p.viaNode:
-			st, err = p.a.pullRawViaNode(p.ctx, r.Locs, r.Lists, p.batch, p.vecBytes)
+			st, err = p.a.pullRawViaNode(p.ctx, r.Locs, r.Lists, p.vecBytes)
 		default:
 			if pl == nil {
 				pl, err = p.puller(r.Holder)
@@ -976,7 +1030,7 @@ func (p *rawPuller) puller(holder uint16) (*transfer.Puller, error) {
 func (p *rawPuller) pull(pl *transfer.Puller, r nodeclient.RawRefs) (transfer.Stats, error) {
 	ctx := p.ctx
 	still := func(locs []uint32) ([]uint32, error) { return p.a.localBulk.RawAbsent(ctx, locs) }
-	return pl.PullRaw(ctx, r.Locs, p.batch, p.class, still, func(locs []uint32, vb int, vecs []byte) error {
+	return pl.PullRaw(ctx, r.Locs, len(r.Locs), p.class, still, func(locs []uint32, vb int, vecs []byte) error {
 		pctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
 		_, _, err := p.a.localBulk.RawPut(pctx, locs, vb, vecs)
@@ -984,30 +1038,32 @@ func (p *rawPuller) pull(pl *transfer.Puller, r nodeclient.RawRefs) (transfer.St
 	})
 }
 
-// failure is the first pull's error, else the context's.
-func (p *rawPuller) failure() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.first != nil {
-		return p.first
-	}
-	return p.ctx.Err()
-}
-
-// wait waits for the pulls queued so far and returns what they brought.
+// wait pulls what was listed, from every holder at once, and returns what the pulls brought.
 func (p *rawPuller) wait() (protocol.StageReply, error) {
+	// What the pulls waited for: the listing.
+	p.a.reg.Counter("bulk.raw_listing_ms").Add(time.Since(p.start).Milliseconds())
+	var wg sync.WaitGroup
+	for holder, ranges := range p.listed {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p.pullFrom(holder, ranges)
+		}()
+	}
+	wg.Wait()
+	p.listed = nil
 	p.mu.Lock()
-	for _, q := range p.queues {
-		close(q)
+	first := p.first
+	if first == nil {
+		first = p.ctx.Err() // the step's time ran out between two requests
 	}
 	p.mu.Unlock()
-	p.wg.Wait()
 	p.cancel()
 	reply := p.reply
 	reply.Bytes = reply.RawBytes
 	p.a.reg.Counter("bulk.bytes_received").Add(reply.RawBytes)
 	p.a.reg.Counter("bulk.raw_vectors_received").Add(reply.RawVectors)
-	return reply, p.first
+	return reply, first
 }
 
 // StageGraph: the navigation graph for this node's data node (the entry role's prerequisite).

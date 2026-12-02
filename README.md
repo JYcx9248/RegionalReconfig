@@ -162,7 +162,10 @@ only through the agents (`RawPath: agent`, the default when the agents are paced
 token-bucket class: `RawPriority` (background by default) after the flip and for the drain,
 data for the eager baselines' copy before the flip. The pacing stays as it is, for now (U8): a
 fixed rate, not adapted to foreground latency, and no byte rate for the drain beyond what
-`RawStreams`, `RawBatchBytes` and the source's read budget allow.
+`RawStreams`, `RawBatchBytes` and the source's read budget allow. A stream and a drain pull each
+holder's vectors in the order of their locations in the page file, every page in one request, and
+the new node writes adjacent pages together (2026-12-02): pulled in the listing's order, list by
+list, the copy wrote a page at a time and waited on the file system's allocations, not on the SSD.
 
 **The Remote baseline (`"Protocol": "remote"`, 2026-12-01):** Koala's Remote, with our own raw
 store as the remote store. Every raw vector stays in a separate tier of raw-store nodes on machines

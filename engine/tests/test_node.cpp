@@ -1897,6 +1897,80 @@ void RawStoreCase(bool direct, uint32_t cache_pages = 0) {
   }
 }
 
+// A stream's installs write a page that holds nothing yet whole, and adjacent such pages in one
+// write: runs longer than a write holds (256 pages), runs of pages named in part, single pages,
+// and pages that hold a vector already (fetched before the stream, or streamed in an earlier
+// request), which keep it. Every vector comes back, and a slot never installed stays empty.
+void RawStoreRuns(bool direct) {
+  RawLayout L;
+  L.vec_bytes = 1000;
+  L.vectors_per_page = 4;
+  L.num_pages = 700;
+  RawStore s("", L, direct);
+  auto vec = [](uint32_t loc, uint8_t* out) {
+    for (size_t i = 0; i < 1000; ++i) out[i] = static_cast<uint8_t>(loc * 11 + i * 3 + 1);
+  };
+  std::vector<uint32_t> here;
+  auto put = [&](std::vector<uint32_t> locs, RawOrigin origin) {
+    std::vector<uint8_t> vecs(locs.size() * 1000);
+    for (size_t i = 0; i < locs.size(); ++i) vec(locs[i], vecs.data() + i * 1000);
+    CHECK(s.Put(locs.data(), locs.size(), vecs.data(), origin) == locs.size());
+    here.insert(here.end(), locs.begin(), locs.end());
+  };
+  auto right = [&] {
+    std::sort(here.begin(), here.end());
+    std::vector<uint8_t> out(here.size() * 1000), ref(1000);
+    s.Get(here.data(), here.size(), out.data());
+    bool same = s.Stats().present == here.size();
+    for (size_t i = 0; i < here.size(); ++i) {
+      vec(here[i], ref.data());
+      same &= std::memcmp(out.data() + i * 1000, ref.data(), 1000) == 0;
+    }
+    for (uint32_t loc = 0; loc < L.locations(); ++loc)
+      same &= s.Present(loc) == std::binary_search(here.begin(), here.end(), loc);
+    return same;
+  };
+  put({10 * 4 + 1, 300 * 4 + 3}, RawOrigin::kFetched);  // on pages the stream will write
+  std::vector<uint32_t> stream;
+  for (uint32_t page = 5; page < 15; ++page) {  // a run of pages named in part; page 10 holds a vector
+    stream.push_back(page * 4);
+    stream.push_back(page * 4 + 2);
+  }
+  for (uint32_t page = 100; page < 420; ++page)  // a run of 320 whole pages; page 300 holds a vector
+    for (uint32_t slot = 0; slot < 4; ++slot)
+      if (page != 300 || slot != 3) stream.push_back(page * 4 + slot);
+  for (uint32_t page : {500u, 502u, 504u, 699u}) stream.push_back(page * 4 + 1);  // single pages
+  put(stream, RawOrigin::kStreamed);
+  CHECK(right());
+  // The file itself, as re-ranking reads it: page 10 with the fetched vector between the two
+  // streamed ones and nothing in its last slot; page 11, written whole, with nothing in the
+  // slots the stream did not name.
+  auto reader = MakePageReader(s.pages(), IoBackend::kPread, 4);
+  AlignedBuffer page = AllocAligned(4096, 4096);
+  uint8_t* bufs[1] = {page.get()};
+  std::vector<uint8_t> ref(1000), zeros(1000, 0);
+  const uint32_t ten = 10, eleven = 11;
+  reader->Read(&ten, bufs, 1);
+  for (uint32_t slot = 0; slot < 3; ++slot) {
+    vec(10 * 4 + slot, ref.data());
+    CHECK(std::memcmp(page.get() + slot * 1000, ref.data(), 1000) == 0);
+  }
+  CHECK(std::memcmp(page.get() + 3 * 1000, zeros.data(), 1000) == 0);
+  reader->Read(&eleven, bufs, 1);
+  for (uint32_t slot = 0; slot < 4; ++slot) {
+    vec(11 * 4 + slot, ref.data());
+    CHECK(std::memcmp(page.get() + slot * 1000, slot % 2 ? zeros.data() : ref.data(), 1000) == 0);
+  }
+  // A later request fills what the first left of pages 5-14, but for page 10's last slot.
+  stream.clear();
+  for (uint32_t page = 5; page < 15; ++page) {
+    if (page != 10) stream.push_back(page * 4 + 1);
+    if (page != 10) stream.push_back(page * 4 + 3);
+  }
+  put(stream, RawOrigin::kStreamed);
+  CHECK(right() && s.Stats().streamed == 20 + 320 * 4 - 1 + 4 + 18 && s.Stats().fetched == 2);
+}
+
 // A Get spread over many pages (600), with repeated locations, comes back complete and in order --
 // also through a read cache, twice: one of 100 pages evicts as it goes, one of 700 serves the
 // second Get without a miss -- and with the node's own reads first, where a Get admits its reads
@@ -2114,6 +2188,8 @@ void TestRawStore() {
     RawStoreCase(false, pages);
     RawStoreCase(true, pages);
   }
+  RawStoreRuns(false);
+  RawStoreRuns(true);
   RawStoreManyPages(false);
   RawStoreManyPages(true);
   for (uint32_t pages : {100u, 700u}) {

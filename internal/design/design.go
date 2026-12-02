@@ -283,7 +283,8 @@ var Open = map[string]Question{
 			"vector it has held (vectors are immutable, and even a deleted vector's page is not " +
 			"freed); a disk budget would need the same hand-off first. Baselines: \"lazy-stream\" " +
 			"also streams the rest in after the flip (StageRaw at RawPriority; RAW_MISSING " +
-			"lists each missing vector once with its holder, as a stream pulled as it arrives; " +
+			"lists each missing vector once with its holder, as a stream, and the agent pulls " +
+			"each holder's in the order of their locations, a page in one request; " +
 			"the rescale waits for it); " +
 			"\"copy-then-flip\" streams before the flip, \"stop-and-copy\" while paused; " +
 			"\"remote\" (Koala's Remote, 2026-12-01) moves none: every raw vector stays in a tier " +

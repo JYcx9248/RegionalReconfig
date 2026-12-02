@@ -375,10 +375,14 @@ size_t RawStore::Put(const uint32_t* locs, size_t n, const uint8_t* vecs, RawOri
                           [&](size_t a, size_t b) { return locs[a] == locs[b]; }),
               order.end());
   // Fetched and inserted vectors -- the engine's writer, a few scattered vectors per page -- go
-  // out as whole pages with O_DIRECT. Bulk installs (bootstrap, streams) come in sorted batches that fill a
-  // page over several requests: buffered, the page cache combines them per page, where whole
-  // pages would rewrite, and first read back, a page per request (measured: a 64 KB stream
-  // request 3.5-4.6 ms, bootstrap 3x slower).
+  // out as whole pages with O_DIRECT. Bulk installs (bootstrap, streams) are buffered: a
+  // bootstrap's batches fill a page over several requests, which the page cache combines per
+  // page, where whole pages would rewrite, and first read back, a page per request (measured:
+  // bootstrap 3x slower); and a stream's pages, which come whole and in the file's order (the
+  // agent's rawPuller), gain nothing from O_DIRECT -- a write into the sparse file costs a block
+  // allocation either way, in this thread instead of the kernel's writeback, and several times
+  // more where the file system's free space is fragmented (c240g5, 2026-12-02: 71-79 MB/s a new
+  // node both ways, 29 instead of 63 on the fragmented one; results/bulk-write-2026-12-01).
   if (dfd_ >= 0 && (origin == RawOrigin::kFetched || origin == RawOrigin::kAdded)) {
     PutPages(locs, vecs, order);
   } else {
@@ -457,15 +461,50 @@ void RawStore::PutPages(const uint32_t* locs, const uint8_t* vecs, const std::ve
   }
 }
 
+// Buffered installs (order: positions into locs/vecs, sorted by location). A page that holds no
+// vector yet is written whole, its other slots zero as the hole they were, and adjacent such
+// pages in one write. Every buffered write takes the file's inode lock, which the kernel's
+// writeback holds while it allocates blocks for the pages written before: a write per page left
+// a stream's install spinning on that lock for a third of its CPU time, the SSD a quarter busy
+// (c240g5, XFS, 2026-12-02; results/bulk-write-2026-12-01). A page that holds vectors keeps
+// them: only the new ones are written, each stretch of adjacent ones in a write.
 void RawStore::PutBuffered(const uint32_t* locs, const uint8_t* vecs, const std::vector<size_t>& order) {
-  const uint32_t vb = layout_.vec_bytes;
-  std::vector<uint8_t> run;
-  ForEachRun(order, locs, layout_, [&](size_t first, size_t count) {
-    run.resize(count * vb);
-    for (size_t k = 0; k < count; ++k)
-      std::memcpy(run.data() + k * vb, vecs + order[first + k] * vb, vb);
-    PwriteAll(fd_, run.data(), run.size(), layout_.offset(locs[order[first]]), path_);
-  });
+  const uint32_t vb = layout_.vec_bytes, ps = layout_.page_size, vpp = layout_.vectors_per_page;
+  std::vector<uint8_t> run;  // the pages run_first .. run_first + run_pages - 1, whole
+  uint32_t run_first = 0, run_pages = 0;
+  auto flush = [&] {
+    if (run_pages) PwriteAll(fd_, run.data(), static_cast<size_t>(run_pages) * ps, static_cast<uint64_t>(run_first) * ps, path_);
+    run_pages = 0;
+  };
+  std::vector<size_t> some;  // a held page's new vectors
+  std::vector<uint8_t> stretch;
+  for (size_t i = 0; i < order.size();) {
+    const uint32_t page = layout_.page(locs[order[i]]);
+    size_t j = i;
+    while (j < order.size() && layout_.page(locs[order[j]]) == page) ++j;
+    bool held = false;
+    for (uint32_t slot = 0; slot < vpp && !held; ++slot) held = Present(page * vpp + slot);
+    if (held) {
+      flush();
+      some.assign(order.begin() + static_cast<std::ptrdiff_t>(i), order.begin() + static_cast<std::ptrdiff_t>(j));
+      ForEachRun(some, locs, layout_, [&](size_t first, size_t count) {
+        stretch.resize(count * vb);
+        for (size_t k = 0; k < count; ++k) std::memcpy(stretch.data() + k * vb, vecs + some[first + k] * vb, vb);
+        PwriteAll(fd_, stretch.data(), stretch.size(), layout_.offset(locs[some[first]]), path_);
+      });
+    } else {
+      if (run_pages && (page != run_first + run_pages || run_pages == kChunkPages)) flush();
+      if (!run_pages) run_first = page;
+      run.resize(static_cast<size_t>(run_pages + 1) * ps);
+      uint8_t* const image = run.data() + static_cast<size_t>(run_pages) * ps;
+      std::memset(image, 0, ps);
+      for (size_t e = i; e < j; ++e)
+        std::memcpy(image + static_cast<size_t>(layout_.slot(locs[order[e]])) * vb, vecs + order[e] * vb, vb);
+      ++run_pages;
+    }
+    i = j;
+  }
+  flush();
 }
 
 std::vector<uint64_t> RawStore::Bitmap() const {
