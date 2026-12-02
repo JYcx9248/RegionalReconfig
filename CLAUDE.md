@@ -309,7 +309,9 @@ RTIER_ENGINE_BIN=$PWD/engine/build go test -race ./...   # go test directly: e2e
   control node's key on the hosts (`authorize_control.sh`); the `*-cloudlab-cpu-*` experiments
   run the lab's Wikipedia runs on CPU nodes (the CPU backend: a check of the workflow on
   separate machines, not the paper's results, which run on GPUs). The `*-cloudlab-gpu-*`
-  experiments run on c240g5 (a P100 per node, node0 the control node): 2 → 4 (`2to4-*`) on the
+  experiments run on c240g5 (a P100 per node; the control node is node0, or the one node whose disks differ
+  from the others', and the configurations' hosts of n1 to n8 are 10.10.1.2, .3, .5-.9 and .1: node3, with a
+  1.92 TB Samsung SSD, in the reservations of 2026-11-03 and 2026-12-01): 2 → 4 (`2to4-*`) on the
   2-node warmup snapshot and 4 → 8 (`4to8-*`) on the 4-node one, each with its capacities,
   after `warmup-check-scaleout-*-cloudlab-gpu` on the small index. They run Ubuntu 24.04. The
   P100 is sm_60: configure with `-DCMAKE_CUDA_ARCHITECTURES=60`, since CMake otherwise builds
