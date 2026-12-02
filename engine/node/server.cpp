@@ -314,9 +314,11 @@ int PeerPool::Take(const std::string& addr) {
   const int one = 1;
   ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
   // A peer that stops answering fails the fetch instead of hanging the query.
-  timeval tv{timeout_ms_ / 1000, (timeout_ms_ % 1000) * 1000};
-  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  if (timeout_ms_ > 0) {
+    timeval tv{timeout_ms_ / 1000, (timeout_ms_ % 1000) * 1000};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  }
   return fd;
 }
 
@@ -437,8 +439,9 @@ void PeerPool::RawGets(const std::vector<fusion::RemoteRequest>& reqs, uint32_t 
 NodeServer::NodeServer(fusion::NodeEngine* engine) : engine_(engine) {
   for (int i = engine->num_workers() - 1; i >= 0; --i) free_workers_.push_back(i);
   const uint32_t vb = engine->vec_bytes();
-  engine->SetRawFetcher([this, vb](const std::string& peer, const uint32_t* locs, size_t n, uint8_t* out) {
-    peers_.RawGet(peer, locs, n, vb, out);
+  engine->SetRawFetcher([this, vb](const std::string& peer, const uint32_t* locs, size_t n, uint8_t* out,
+                                   bool pull) {
+    (pull ? pulls_ : peers_).RawGet(peer, locs, n, vb, out);
     raw_received_.fetch_add(static_cast<uint64_t>(n) * vb, std::memory_order_relaxed);
   });
   // The Remote baseline's reads (an engine on its own raw store never asks): not raw vectors
@@ -448,7 +451,7 @@ NodeServer::NodeServer(fusion::NodeEngine* engine) : engine_(engine) {
 
 NodeServer::~NodeServer() {
   Stop();
-  engine_->SetRawFetcher(nullptr);  // peers_ and remote_ go away with the server
+  engine_->SetRawFetcher(nullptr);  // peers_, pulls_ and remote_ go away with the server
   engine_->SetRemoteFetcher(nullptr);
 }
 

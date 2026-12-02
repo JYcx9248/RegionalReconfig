@@ -299,7 +299,10 @@ RTIER_ENGINE_BIN=$PWD/engine/build go test -race ./...   # go test directly: e2e
   (`--own-reads-first`, 2026-11-28; the `*-copy-then-flip-queries-first` files) orders them the
   other way round: the stream gets what the queries leave of the device, a batch of
   `--io-depth`/8 reads at a time, so an old owner the queries keep busy streams nothing until the
-  load falls. Without an order, copy-then-flip's stream takes about its share by queue depth (a
+  load falls. A pull waits for that as long as it takes: since 2026-12-02 neither the data node's
+  request to the holder nor the agent's `RAW_PULL` has a deadline of its own, only the step's
+  (`StageTimeout`); before, every queries-first run under load failed at its first pull, after 30 s.
+  Without an order, copy-then-flip's stream takes about its share by queue depth (a
   `RAW_GET` puts up to 256 reads at the device at once): it runs near its unloaded pace and the
   queries lose 20-30% while it copies.
 - **Cluster runs** (`run_cluster.py`, as Koala deploys): this machine runs the stages, the

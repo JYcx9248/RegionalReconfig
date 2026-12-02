@@ -272,7 +272,8 @@ void LinkPeers(NodeEngine* node, uint16_t self, std::map<uint16_t, NodeEngine*> 
     by_addr[addr] = kv.second;
   }
   node->SetNodes(self, book);
-  node->SetRawFetcher([by_addr](const std::string& peer, const uint32_t* locs, size_t n, uint8_t* out) {
+  node->SetRawFetcher([by_addr](const std::string& peer, const uint32_t* locs, size_t n, uint8_t* out,
+                                bool) {
     auto it = by_addr.find(peer);
     if (it == by_addr.end()) throw std::runtime_error("unknown peer " + peer);
     it->second->RawGet(locs, n, out);
@@ -2417,7 +2418,7 @@ void TestRawMigration() {
   // fetch, and the holder serves each vector once.
   auto slow = OpenNode(f, {}, false, f.index_nopages);
   slow->SetNodes(8, {{1, "node-1"}});
-  slow->SetRawFetcher([&](const std::string&, const uint32_t* locs, size_t n, uint8_t* out) {
+  slow->SetRawFetcher([&](const std::string&, const uint32_t* locs, size_t n, uint8_t* out, bool) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     src->RawGet(locs, n, out);
   });
@@ -2456,7 +2457,7 @@ void TestRawMigration() {
     both->SetNodes(query_first ? 11 : 12, {{1, "node-1"}});
     std::atomic<int> calls{0};
     std::atomic<uint64_t> asked{0};
-    both->SetRawFetcher([&](const std::string&, const uint32_t* locs, size_t n, uint8_t* out) {
+    both->SetRawFetcher([&](const std::string&, const uint32_t* locs, size_t n, uint8_t* out, bool) {
       asked += n;
       if (calls++ == 0)
         for (int i = 0; i < 500 && both->fetch_stats().coalesced == 0; ++i)
@@ -2497,7 +2498,7 @@ void TestRawMigration() {
   std::condition_variable cv;
   std::set<std::string> busy, asked;
   bool probing = true, met = false;
-  split->SetRawFetcher([&](const std::string& peer, const uint32_t* locs, size_t n, uint8_t* out) {
+  split->SetRawFetcher([&](const std::string& peer, const uint32_t* locs, size_t n, uint8_t* out, bool) {
     {
       std::unique_lock<std::mutex> l(mu);
       asked.insert(peer);
@@ -2553,7 +2554,7 @@ void TestFetchExtra() {
     std::vector<uint32_t> locs;
   };
   std::vector<Asked> extras;  // the extras' requests -- not only candidates -- as they reached a holder
-  dst->SetRawFetcher([&](const std::string& peer, const uint32_t* locs, size_t n, uint8_t* out) {
+  dst->SetRawFetcher([&](const std::string& peer, const uint32_t* locs, size_t n, uint8_t* out, bool) {
     {
       std::unique_lock<std::mutex> l(mu);
       bool extra = false;
@@ -2781,7 +2782,7 @@ void TestFetchExtraMigrate() {
     if (cache_bytes) o.fetch_cache_bytes = cache_bytes;
     auto e = NodeEngine::Open(o);
     e->SetNodes(2, {{1, "node-1"}});
-    e->SetRawFetcher([&](const std::string&, const uint32_t* locs, size_t n, uint8_t* out) {
+    e->SetRawFetcher([&](const std::string&, const uint32_t* locs, size_t n, uint8_t* out, bool) {
       if (const int d = delay_ms.load()) std::this_thread::sleep_for(std::chrono::milliseconds(d));
       src->RawGet(locs, n, out);
     });
@@ -3614,7 +3615,7 @@ void TestFetchHoldsNoWorker() {
   std::mutex mu;
   std::condition_variable cv;
   bool waiting = false, go = false;
-  dst->SetRawFetcher([&](const std::string&, const uint32_t* locs, size_t n, uint8_t* out) {
+  dst->SetRawFetcher([&](const std::string&, const uint32_t* locs, size_t n, uint8_t* out, bool) {
     {
       std::unique_lock<std::mutex> l(mu);
       waiting = true;
@@ -3676,6 +3677,80 @@ void TestFetchHoldsNoWorker() {
   ::close(b);
   server.Stop();
   serve.join();
+}
+
+// A pull's requests to a holder have no timeout (NodeServer::pulls_): with --own-reads-first a
+// holder whose queries keep its device busy answers a stream's RAW_GET only when they let up. A
+// query's (peers_, with a timeout) fails instead of hanging the query.
+void TestPeerPoolTimeouts() {
+  const int ln = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+  socklen_t len = sizeof(addr);
+  CHECK(ln >= 0 && ::bind(ln, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 && ::listen(ln, 4) == 0 &&
+        ::getsockname(ln, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+  const std::string peer = "127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
+  constexpr uint32_t kVecBytes = 8;
+  constexpr int kAnswerMs = 600;
+  // The holder: answers each of two connections' first RAW_GET kAnswerMs after it came, each
+  // vector's bytes its location's low byte, then closes the connection.
+  std::thread holder([&] {
+    for (int k = 0; k < 2; ++k) {
+      const int fd = ::accept(ln, nullptr, nullptr);
+      if (fd < 0) return;
+      rtier::Frame req;
+      if (rtier::ReadFrame(fd, &req)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(kAnswerMs));
+        rtier::BodyReader r(req.body.data(), req.body.size());
+        const uint32_t n = r.Get<uint32_t>();
+        rtier::BodyWriter w;
+        w.Put<uint32_t>(kVecBytes);
+        for (uint32_t i = 0; i < n; ++i) {
+          const std::vector<uint8_t> v(kVecBytes, static_cast<uint8_t>(r.Get<uint32_t>()));
+          w.PutBytes(v.data(), v.size());
+        }
+        rtier::Frame resp;
+        resp.type = req.type;
+        resp.req_id = req.req_id;
+        resp.flags = rtier::kFlagResponse;
+        resp.status = rtier::kOk;
+        resp.body = std::move(w.buf);
+        try {
+          rtier::WriteFrame(fd, resp);
+        } catch (const std::exception&) {  // the first client gave up
+        }
+      }
+      ::close(fd);
+    }
+  });
+  const std::vector<uint32_t> locs = {3, 5, 9};
+  std::vector<uint8_t> out(locs.size() * kVecBytes, 0);
+  bool timed_out = false;
+  {
+    rtier::PeerPool queries(200);
+    try {
+      queries.RawGet(peer, locs.data(), locs.size(), kVecBytes, out.data());
+    } catch (const std::exception&) {
+      timed_out = true;
+    }
+  }
+  rtier::PeerPool pulls(0);
+  const auto t0 = std::chrono::steady_clock::now();
+  bool answered = true;
+  try {
+    pulls.RawGet(peer, locs.data(), locs.size(), kVecBytes, out.data());
+  } catch (const std::exception& e) {
+    std::printf("    pull: %s\n", e.what());
+    answered = false;
+  }
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  holder.join();
+  ::close(ln);
+  bool right = answered;
+  for (size_t i = 0; i < locs.size(); ++i)
+    for (uint32_t b = 0; b < kVecBytes; ++b) right = right && out[i * kVecBytes + b] == static_cast<uint8_t>(locs[i]);
+  CHECK(timed_out && right && ms >= 0.9 * kAnswerMs);
 }
 
 // The navigation graph's lists for every query at `graph`.
@@ -4630,6 +4705,7 @@ int main() {
       {"streamer", TestStreamer},
       {"wire", TestWire},
       {"fetch_holds_no_worker", TestFetchHoldsNoWorker},
+      {"peer_pool_timeouts", TestPeerPoolTimeouts},
       {"fetch_cache_bound", TestFetchCacheBound},
       {"remote_raw_tier", TestRemoteRawTier},
   };

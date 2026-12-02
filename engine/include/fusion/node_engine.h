@@ -224,9 +224,11 @@ using RawPutResult = PQPutResult;
 
 // Fetches n raw vectors (vec_bytes each, in the order of locs) from the data node at `peer`,
 // which holds them, into out. Throws on failure. The node server installs one (the peer's
-// RAW_GET).
+// RAW_GET). pull: for a stream's or a drain's RAW_PULL, which may wait as long as the holder makes
+// it -- with --own-reads-first a holder whose queries keep its device busy admits a peer's reads
+// only when they let up, minutes under load -- where a query's fetch fails after a timeout.
 using RawFetcher = std::function<void(const std::string& peer, const uint32_t* locs, size_t n,
-                                      uint8_t* out)>;
+                                      uint8_t* out, bool pull)>;
 
 // The Remote baseline (NodeOptions::raw_remote): a request to a node of the remote raw-vector tier
 // at addr, for the n raw vectors at locs, into out (vec_bytes each, in order).

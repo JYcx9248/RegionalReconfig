@@ -1607,7 +1607,7 @@ class NodeEngineImpl : public NodeEngine {
       for (const Posting& q : ps) ls.push_back(q.seg->seg.locs[q.j]);
       std::sort(ls.begin(), ls.end());
       ls.erase(std::unique(ls.begin(), ls.end()), ls.end());
-      FetchFrom(holder, ls, &buf);
+      FetchFrom(holder, ls, &buf, /*pull=*/true);
       r.installed += raw_->Put(ls.data(), ls.size(), buf.data(), RawOrigin::kStreamed);
       for (const Posting& q : ps) q.seg->SetHolder(q.j, kSelfHolder);
       return ls;
@@ -2441,9 +2441,11 @@ class NodeEngineImpl : public NodeEngine {
     return f;
   }
 
-  // Fetches the vectors at locs (sorted, unique) from the data node `holder` into *buf.
-  // RawMissingError if the node does not know where that holder is, or the fetch fails.
-  void FetchFrom(uint16_t holder, const std::vector<uint32_t>& locs, std::vector<uint8_t>* buf) {
+  // Fetches the vectors at locs (sorted, unique) from the data node `holder` into *buf; pull: for
+  // RAW_PULL (RawFetcher). RawMissingError if the node does not know where that holder is, or the
+  // fetch fails.
+  void FetchFrom(uint16_t holder, const std::vector<uint32_t>& locs, std::vector<uint8_t>* buf,
+                 bool pull = false) {
     std::string addr;
     RawFetcher fetch;
     {
@@ -2461,7 +2463,7 @@ class NodeEngineImpl : public NodeEngine {
     if (!fetch) throw RawMissingError("raw vectors are missing and this node has no fetcher");
     buf->resize(locs.size() * raw_->layout().vec_bytes);
     try {
-      fetch(addr, locs.data(), locs.size(), buf->data());
+      fetch(addr, locs.data(), locs.size(), buf->data(), pull);
     } catch (const std::exception& e) {
       throw RawMissingError(StrFormat("fetching %zu raw vectors from node %u (%s): %s", locs.size(),
                                       holder, addr.c_str(), e.what()));

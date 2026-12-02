@@ -263,7 +263,11 @@ func (a *Agent) Run(ctx context.Context) error {
 		return a.localBulk.PQGet(ctx, ids) // peers staging our partitions pull their PQ codes
 	}
 	a.bulk.Raw = func(ctx context.Context, locs []uint32) (int, []byte, error) {
-		return a.localBulk.RawGet(ctx, locs) // ... and stream the raw vectors we hold
+		// ... and stream the raw vectors we hold: within a step's timeout, not the node client's
+		// 30 s, since with --own-reads-first our queries hold a stream's reads until they let up.
+		ctx, cancel := context.WithTimeout(ctx, a.stepTimeout())
+		defer cancel()
+		return a.localBulk.RawGet(ctx, locs)
 	}
 	go a.bulk.Serve(bln)
 	go a.serveQueries(ctx, qln)

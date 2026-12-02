@@ -35,6 +35,7 @@ namespace rtier {
 // duration. Thread-safe.
 class PeerPool {
  public:
+  // timeout_ms: how long a request waits for the peer to take or answer it; 0: as long as it takes.
   // max_idle: the idle connections kept per address. A burst opens more, closed again as they
   // come back -- each one kept is a descriptor here and a thread at the peer.
   explicit PeerPool(int timeout_ms = 30000, size_t max_idle = 16) : timeout_ms_(timeout_ms), max_idle_(max_idle) {}
@@ -122,6 +123,10 @@ class NodeServer {
   uint64_t next_conn_ = 0;
   OpStats stats_[256];
   PeerPool peers_;  // the engine's raw-vector fetcher (installed by the constructor)
+  // ... for RAW_PULL, with no timeout: with --own-reads-first a holder whose queries keep its device
+  // busy admits a peer's reads only when they let up -- minutes under load -- and the agent's step
+  // timeout bounds the stream. A query's fetch (peers_) still fails after 30 s.
+  PeerPool pulls_{0};
   // The engine's remote fetcher (the Remote baseline): every re-ranking reads from each node of the
   // tier, so connections are kept for as many as can be in flight to one -- an aggregator's
   // NodeConns RERANKs, from each aggregator -- and a busy node opens none per request.

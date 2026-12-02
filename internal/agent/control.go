@@ -344,12 +344,12 @@ func (a *Agent) rawViaNode() bool {
 // pullRawViaNode has the data node pull locs (lists[i] names locs[i]) from the holders its
 // postings in those lists record, in one request (the puller cut it: a second cut would part a
 // page's vectors); Stats counts the vectors it installed (those it held already, fetched by
-// queries meanwhile, are skipped by the node itself).
+// queries meanwhile, are skipped by the node itself). No deadline of its own, only the step's:
+// with --own-reads-first a holder whose queries keep its device busy admits the pull's reads only
+// when they let up, minutes under load.
 func (a *Agent) pullRawViaNode(ctx context.Context, locs, lists []uint32, vecBytes int) (transfer.Stats, error) {
 	start := time.Now()
-	pctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	installed, _, err := a.localBulk.RawPull(pctx, locs, lists)
+	installed, _, err := a.localBulk.RawPull(ctx, locs, lists)
 	st := transfer.Stats{Vectors: int64(installed), Bytes: int64(installed) * int64(vecBytes)}
 	if err != nil {
 		return st, err
