@@ -45,19 +45,19 @@ static void Usage() {
   --layout L             bucket | id (default: the layout the partitions were written for)
   --io B                 auto | uring | aio | pread (default auto)
   --io-depth D           (default 64): each reader's queue depth, and with --peer-reads-first or
-                         --own-reads-first the device reads the node has at the device at once
+                         --own-reads-first the room at the device the second class waits for
   --no-direct            buffered instead of O_DIRECT reads
   --read-iops N          device reads per second this node may issue (default 0 = no limit): a
                          node's own share of an SSD that several nodes use, where no cgroup can
                          set one (fusion/read_budget.h says what counts as a read)
   --peer-reads-first     the reads served to other nodes (RAW_GET) go to the device before this
                          node's own, whose queries get what a transfer leaves: a baseline,
-                         copy-then-flip whose stream goes first. Needs no --read-iops: at most
-                         --io-depth reads at the device at once, a peer's let in first
-                         (fusion/read_budget.h)
+                         copy-then-flip whose stream goes first. Needs no --read-iops: a peer's
+                         reads go in as they come, the node's own wait while those leave no room
+                         in --io-depth reads at the device (fusion/read_budget.h)
   --own-reads-first      the other way round: this node's own reads (its queries' re-ranking)
-                         go first, and the reads it serves to other nodes get what they leave,
-                         a few at a time: a baseline, copy-then-flip whose stream yields to the
+                         go in as they come, and the reads it serves to other nodes get the room
+                         they leave: a baseline, copy-then-flip whose stream yields to the
                          queries (fusion/read_budget.h)
   --max-vectors N        vector-ID space, with room for inserted vectors (U14; default: the
                          index's vectors)

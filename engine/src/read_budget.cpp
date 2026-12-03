@@ -41,23 +41,34 @@ ReadBudget::ReadBudget(uint64_t reads_per_sec, ReadOrder order, uint32_t depth)
 }
 
 ReadBudget::Admission::~Admission() {
-  if (b_ && held_) b_->Release(held_);
+  if (b_ && held_) b_->Release(held_, first_);
+}
+
+void ReadBudget::Admission::Done(uint32_t n) {
+  n = std::min(n, held_);
+  if (!b_ || !n) return;
+  held_ -= n;
+  b_->Release(n, first_);
 }
 
 ReadBudget::Admission ReadBudget::Admit(uint64_t reads, ReadClass c) {
   uint32_t held = 0;
+  const bool first = depth_ && c == first_;
   if (depth_ && reads) {
-    // A request larger than the depth takes all of it: it is at the device alone, at its own
-    // queue depth, as it would be with nothing else to read.
-    held = static_cast<uint32_t>(std::min<uint64_t>(reads, depth_));
     const auto t0 = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> l(order_mu_);
-    if (c == first_) {
-      ++first_waiting_;
-      order_cv_.wait(l, [&] { return in_flight_ + held <= depth_; });
-      --first_waiting_;
+    if (first) {
+      // As they come: a place each, which only the other class waits for.
+      held = static_cast<uint32_t>(std::min<uint64_t>(reads, UINT32_MAX));
+      first_in_flight_ += held;
     } else {
-      order_cv_.wait(l, [&] { return first_waiting_ == 0 && in_flight_ + held <= depth_; });
+      // A request larger than the depth takes all of it: it is at the device alone, at its own
+      // queue depth, as it would be with nothing else to read. A re-ranking's batch (the node's
+      // own, with peers first) goes in as it comes while no peer's read is at the device.
+      held = static_cast<uint32_t>(std::min<uint64_t>(reads, depth_));
+      order_cv_.wait(l, [&] {
+        return (c == ReadClass::kOwn && first_in_flight_ == 0) || in_flight_ + held <= depth_;
+      });
     }
     in_flight_ += held;
     l.unlock();
@@ -66,13 +77,20 @@ ReadBudget::Admission ReadBudget::Admit(uint64_t reads, ReadClass c) {
                        std::memory_order_relaxed);
   }
   Charge(reads, c);
-  return Admission(this, held);
+  return Admission(this, held, first);
 }
 
-void ReadBudget::Release(uint32_t held) {
+uint32_t ReadBudget::peer_batch() const {
+  if (order_ != ReadOrder::kOwnFirst || !depth_) return UINT32_MAX;
+  std::lock_guard<std::mutex> l(order_mu_);
+  return std::max(std::max<uint32_t>(1, depth_ / 8), depth_ - std::min(in_flight_, depth_));
+}
+
+void ReadBudget::Release(uint32_t held, bool first) {
   {
     std::lock_guard<std::mutex> l(order_mu_);
     in_flight_ -= held;
+    if (first) first_in_flight_ -= held;
   }
   order_cv_.notify_all();
 }
@@ -108,6 +126,8 @@ ReadBudgetStats ReadBudget::Stats() const {
   s.charged = charged_.load(std::memory_order_relaxed);
   s.peer = peer_.load(std::memory_order_relaxed);
   s.wait_us = wait_ns_.load(std::memory_order_relaxed) / 1000;
+  std::lock_guard<std::mutex> l(order_mu_);
+  s.in_flight = in_flight_;
   return s;
 }
 

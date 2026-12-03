@@ -561,11 +561,14 @@ void RawStore::Get(const uint32_t* locs, size_t n, uint8_t* out) {
   // another, each waited out the device's latency -- a peer's RAW_GET of 200 scattered vectors
   // took 18-21 ms on BIGANN-20M -- while the device serves many reads at once. Buffered on
   // purpose: reading with O_DIRECT lost the page-cache hits and the read-ahead (engine/README.md).
-  // With the node's own reads first, a peer's reads go to the device a few at a time, each batch
-  // admitted alone (ReadBudget::peer_batch), so that the queries wait for at most one batch.
-  const size_t window = budget_ ? std::min<size_t>(kReadsInFlight, budget_->peer_batch()) : kReadsInFlight;
-  for (size_t w = 0; w < runs.size(); w += window) {
-    const size_t end = std::min(runs.size(), w + window);
+  // With the node's own reads first, a peer's reads go to the device in windows sized to the room
+  // the node's own leave there (ReadBudget::peer_batch), each read's place given back as it is
+  // done: the queries wait for at most what the stream has at the device when they read, and the
+  // stream alone keeps the device busy -- a fixed few at a time, it ran at about half its pace
+  // after the load (CloudLab, 2026-12-02).
+  for (size_t w = 0, end = 0; w < runs.size(); w = end) {
+    const size_t window = budget_ ? std::min<size_t>(kReadsInFlight, budget_->peer_batch()) : kReadsInFlight;
+    end = std::min(runs.size(), w + window);
     if (cache) {
       // With a read cache (fusion/raw_cache.h), a page at a time -- a page's runs come in a row --
       // from the cache, else whole from the page cache or the device, and kept: the cache sees
@@ -596,12 +599,13 @@ void RawStore::Get(const uint32_t* locs, size_t n, uint8_t* out) {
         }
         device.push_back(i);
       }
-      const auto a = Admit(budget_, device.size(), ReadClass::kPeer);
+      auto a = Admit(budget_, device.size(), ReadClass::kPeer);
       for (size_t i : device)
         ::posix_fadvise(fd_, static_cast<off_t>(static_cast<uint64_t>(reads[i].page) * ps), ps, POSIX_FADV_WILLNEED);
       for (size_t i : device) {
         uint8_t* page = pages.data() + i * ps;
         PreadAll(fd_, page, ps, static_cast<uint64_t>(reads[i].page) * ps, path_);
+        if (a) a->Done(1);
         cache->Insert(reads[i].page, page, reads[i].ticket);
       }
       for (size_t i = 0; i < reads.size(); ++i)
@@ -628,11 +632,17 @@ void RawStore::Get(const uint32_t* locs, size_t n, uint8_t* out) {
     }
     // A peer's reads (RAW_GET), admitted together: with --peer-reads-first they go to the device
     // ahead of the node's own.
-    const auto a = Admit(budget_, device.size(), ReadClass::kPeer);
+    auto a = Admit(budget_, device.size(), ReadClass::kPeer);
     for (size_t k : device)  // only a hint: if it fails, the read below waits out the device alone
       ::posix_fadvise(fd_, static_cast<off_t>(runs[k].off), static_cast<off_t>(runs[k].count * vb), POSIX_FADV_WILLNEED);
-    for (size_t k = w; k < end; ++k)
-      if (!runs[k].here) PreadAll(fd_, got.data() + runs[k].first * vb, runs[k].count * vb, runs[k].off, path_);
+    for (size_t k = w, d = 0; k < end; ++k) {
+      if (runs[k].here) continue;
+      PreadAll(fd_, got.data() + runs[k].first * vb, runs[k].count * vb, runs[k].off, path_);
+      if (d < device.size() && device[d] == k) {  // its page's device read is done
+        ++d;
+        if (a) a->Done(1);
+      }
+    }
   }
   for (size_t u = 0; u < uniq.size(); ++u) std::memcpy(out + uniq[u] * vb, got.data() + u * vb, vb);
   for (size_t p = 0, u = 0; p < order.size(); ++p) {  // copies for the repeated ones

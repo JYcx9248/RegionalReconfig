@@ -293,13 +293,18 @@ RTIER_ENGINE_BIN=$PWD/engine/build go test -race ./...   # go test directly: e2e
   (`scripts/evict_cache.py`).
 - **No experiment limits reads** since 2026-11-12 (the CloudLab files dropped their 40K budget):
   a node still counts its device reads (stats `reads`: `charged`, `peer`), and copy-then-flip's
-  stream-first baseline (`--peer-reads-first`) orders them without a rate: at most `--io-depth`
-  reads at the device at once, a peer's let in before the node's own. The runs before used the
+  stream-first baseline (`--peer-reads-first`) orders them without a rate: a peer's reads go to
+  the device as they come, the node's own wait while a peer's are there and leave no room in
+  `--io-depth` reads (with none there, they go in as they come). The runs before used the
   budget, and stream-first then ordered the budget's queue. Its queries-first baseline
   (`--own-reads-first`, 2026-11-28; the `*-copy-then-flip-queries-first` files) orders them the
-  other way round: the stream gets what the queries leave of the device, a batch of
-  `--io-depth`/8 reads at a time, so an old owner the queries keep busy streams nothing until the
-  load falls. A pull waits for that as long as it takes: since 2026-12-02 neither the data node's
+  other way round: the queries' reads go in as they come, and the stream gets the room they leave
+  under `--io-depth` (windows of that room, `--io-depth`/8 at least, each read's place back as it
+  is done), so an old owner the queries keep busy streams nothing until the load falls, and the
+  stream alone runs at its own pace. Until 2026-12-02 the first class waited for room too, and a
+  re-ranking's batch took the whole depth: an old owner answered 23-27% fewer queries with an
+  order, stream or none, and the stream after the load ran at about half its pace (the runs in
+  `results/cloudlab-gpu/2026-12-02/qf-serialized-admission`). A pull waits for that as long as it takes: since 2026-12-02 neither the data node's
   request to the holder nor the agent's `RAW_PULL` has a deadline of its own, only the step's
   (`StageTimeout`); before, every queries-first run under load failed at its first pull, after 30 s.
   Without an order, copy-then-flip's stream takes about its share by queue depth (a

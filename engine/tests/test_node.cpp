@@ -2008,6 +2008,7 @@ void RawStoreManyPages(bool direct, uint32_t cache_pages = 0, bool own_first = f
     CHECK(same);
     if (round == 0 && cache_pages) first = s.cache()->Stats();
   }
+  CHECK(budget.Stats().in_flight == 0);  // every window's places given back
   if (cache_pages >= L.num_pages) {
     const RawCacheStats cs = s.cache()->Stats();
     CHECK(cs.peer_misses == first.peer_misses && cs.peer_hits > first.peer_hits && cs.evicted == 0);
@@ -2924,58 +2925,82 @@ void TestReadBudget() {
           st.wait_us == 0);
   }
   {
-    // Peers first with no rate: one read at the device at once (depth 1), and a peer's read goes in
-    // ahead of an own read that waited longer. The own read goes in once the peer's is done.
-    ReadBudget b(0, ReadOrder::kPeersFirst, 1);
-    std::atomic<int> seq{0};
-    int own_at = 0, peer_at = 0;
-    auto held = std::make_unique<ReadBudget::Admission>(b.Admit(4));  // more than the depth: all of it
-    std::thread own([&] {
-      const ReadBudget::Admission a = b.Admit(1);
-      own_at = ++seq;
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // Own first: the node's own reads go to the device as they come -- two batches larger than the
+    // depth at once (until 2026-12-02 the second waited for the first: the queries' reads went to
+    // the device one batch at a time) -- and a peer's read waits while they leave no room.
+    ReadBudget b(0, ReadOrder::kOwnFirst, 1);
+    auto x = std::make_unique<ReadBudget::Admission>(b.Admit(4));
+    auto t0 = Clock::now();
+    auto y = std::make_unique<ReadBudget::Admission>(b.Admit(4));
+    const bool own_free = since(t0) < 0.05;
+    std::atomic<bool> peer_in{false};
     std::thread peer([&] {
       const ReadBudget::Admission a = b.Admit(1, ReadClass::kPeer);
-      peer_at = ++seq;
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));  // at the device a while
+      peer_in = true;
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    const bool both_waited = seq.load() == 0;
-    held.reset();
-    own.join();
+    const bool waited = !peer_in.load();
+    x.reset();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const bool still = !peer_in.load();  // y's reads are still at the device
+    y.reset();
     peer.join();
     const ReadBudgetStats st = b.Stats();
-    CHECK(both_waited && peer_at == 1 && own_at == 2 && st.depth == 1 && st.charged == 6 && st.peer == 1 &&
-          st.wait_us >= 100000);
+    CHECK(own_free && waited && still && peer_in && st.depth == 1 && st.charged == 9 && st.peer == 1 &&
+          st.in_flight == 0 && st.wait_us >= 60000);
   }
   {
-    // Own first, the other way round: an own read goes in ahead of a peer's read that waited
-    // longer, and the peer's once the own one is done. A peer's request is then cut into batches
-    // of depth / 8 reads (at least one).
-    ReadBudget b(0, ReadOrder::kOwnFirst, 1);
-    std::atomic<int> seq{0};
-    int own_at = 0, peer_at = 0;
-    auto held = std::make_unique<ReadBudget::Admission>(b.Admit(4));
-    std::thread peer([&] {
-      const ReadBudget::Admission a = b.Admit(1, ReadClass::kPeer);
-      peer_at = ++seq;
+    // Own first: a peer's window is the room the node's own reads leave, depth / 8 at least, and a
+    // read gives its place back as it is done: the stream alone keeps the device full.
+    ReadBudget b(0, ReadOrder::kOwnFirst, 64);
+    const bool idle = b.peer_batch() == 64;
+    auto own = std::make_unique<ReadBudget::Admission>(b.Admit(40));
+    const bool part = b.peer_batch() == 24;
+    auto more = std::make_unique<ReadBudget::Admission>(b.Admit(200));
+    const bool none = b.peer_batch() == 8;
+    own.reset();
+    more.reset();
+    ReadBudget::Admission w = b.Admit(64, ReadClass::kPeer);  // the whole room
+    std::atomic<bool> next_in{false};
+    std::thread next([&] {
+      const ReadBudget::Admission a = b.Admit(8, ReadClass::kPeer);
+      next_in = true;
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const bool waited = !next_in.load();
+    w.Done(8);  // eight of w's reads are done: room for the next window
+    next.join();
+    const uint32_t held = b.Stats().in_flight;
+    w.Done(100);  // at most what it holds
+    const ReadBudgetStats st = b.Stats();
+    CHECK(idle && part && none && waited && next_in && held == 56 && st.in_flight == 0 &&
+          ReadBudget(0, ReadOrder::kOwnFirst, 4).peer_batch() == 4);
+  }
+  {
+    // Peers first: a peer's reads go to the device as they come, also past the depth; the node's
+    // own wait while a peer's read is there and leaves no room, and with none there they go in as
+    // they come -- two batches larger than the depth at once: with no stream the queries lose
+    // nothing.
+    ReadBudget b(0, ReadOrder::kPeersFirst, 1);
+    auto x = std::make_unique<ReadBudget::Admission>(b.Admit(4));
+    auto t0 = Clock::now();
+    auto y = std::make_unique<ReadBudget::Admission>(b.Admit(4));
+    auto p = std::make_unique<ReadBudget::Admission>(b.Admit(2, ReadClass::kPeer));
+    const bool free = since(t0) < 0.05;
+    x.reset();
+    y.reset();
+    std::atomic<bool> own_in{false};
     std::thread own([&] {
       const ReadBudget::Admission a = b.Admit(1);
-      own_at = ++seq;
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));  // at the device a while
+      own_in = true;
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    const bool both_waited = seq.load() == 0;
-    held.reset();
+    const bool waited = !own_in.load();
+    p.reset();
     own.join();
-    peer.join();
     const ReadBudgetStats st = b.Stats();
-    CHECK(both_waited && own_at == 1 && peer_at == 2 && st.depth == 1 && st.charged == 6 && st.peer == 1 &&
-          b.peer_batch() == 1 && ReadBudget(0, ReadOrder::kOwnFirst, 64).peer_batch() == 8 &&
-          ReadBudget(0, ReadOrder::kPeersFirst, 64).peer_batch() == UINT32_MAX &&
+    CHECK(free && waited && own_in && st.depth == 1 && st.charged == 11 && st.peer == 2 && st.in_flight == 0 &&
+          st.wait_us >= 40000 && ReadBudget(0, ReadOrder::kPeersFirst, 64).peer_batch() == UINT32_MAX &&
           ReadBudget(0).peer_batch() == UINT32_MAX);
   }
   {
