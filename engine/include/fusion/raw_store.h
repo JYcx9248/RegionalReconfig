@@ -120,6 +120,11 @@ class RawStore {
   // replacing the file there at once; returns how many vectors they mark. One installed
   // meanwhile may or may not be among them. Refused for an anonymous file.
   uint64_t SaveBitmap();
+  // Returns once every vector whose write returned before the call is on the device (fdatasync).
+  // A stream's installs go through the page cache (PutBuffered): when its last one returns, as
+  // much of the copy as the kernel lets a file keep dirty -- a tenth of the machine's memory by
+  // default -- is still in memory, and is written out while the node already reads for queries.
+  void Sync();
   // Copies n vectors out (vec_bytes each, in the order of locs), for a peer (RAW_GET): its device
   // reads are a peer's to the read budget. Throws RawMissingError, having copied nothing, if one
   // is not here.

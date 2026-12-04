@@ -148,6 +148,7 @@ const char* OpName(uint8_t op) {
     case kSegmentPut: return "segment_put";
     case kSegmentInstall: return "segment_install";
     case kFetchExtra: return "fetch_extra";
+    case kRawSync: return "raw_sync";
     default: return nullptr;
   }
 }
@@ -881,6 +882,10 @@ Frame NodeServer::Handle(const Frame& req, const std::function<void(const Frame&
       case kRawSave:
         Require(r.remaining() == 0, "trailing bytes in RAW_SAVE");
         w.Put<uint64_t>(e.RawSave());
+        break;
+      case kRawSync:
+        Require(r.remaining() == 0, "trailing bytes in RAW_SYNC");
+        e.RawSync();
         break;
       case kPQSave: {
         const std::string path = TakeStr(&r);

@@ -111,6 +111,11 @@
 //                   (the node fetches what it lacks from the holders its postings in those
 //                   lists record, with RAW_GET, and installs it: a stream that does not pass
 //                   through the agents; those postings then name this node)
+//   RAW_SYNC        -                                         -> -
+//                   (returns once every raw vector installed before it is on the SSD: a
+//                   stream's and a drain's installs go through the page cache, and their agent
+//                   ends them with this, so that a copy is done when it is on the new node's
+//                   disk, not when its last write returned)
 //   FETCH_EXTRA     u32 n, u32 refill, u32 m,                 -> -
 //                   (u16 id, u16 pad)[m]
 //                   (FetchExtra, U9: each request a query's fetch sends to one of those holders
@@ -276,6 +281,7 @@ enum Op : uint8_t {
   kSegmentPut = 0x46,
   kSegmentInstall = 0x47,
   kFetchExtra = 0x49,
+  kRawSync = 0x4A,
 };
 
 enum Status : uint16_t {

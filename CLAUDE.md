@@ -159,9 +159,20 @@ RTIER_ENGINE_BIN=$PWD/engine/build go test -race ./...   # go test directly: e2e
   blocks either way (`results/bulk-write-2026-12-01`). Under load (4 -> 8 at 90 s, one run each,
   2026-12-02, `results/cloudlab-gpu/2026-12-02`): copy-then-flip flips 138 s after the trigger on
   Wikipedia (220-225 s before), 894 s on Amazon 300M (1,541-1,723 s) and 1,088 s on SPACEV-1B
-  (1,907-2,043 s), every answer the same. A copy counts as done when its last write returns (user,
-  2026-12-02), as in every run before: its last pages can still be in the page cache then (Amazon
-  300M: minutes of writeback after the flip).
+  (1,907-2,043 s), every answer the same. A stream or a drain is done when what it brought is on
+  the node's SSD (user, 2026-12-04): the agent ends it with `RAW_SYNC`, the data node's `fdatasync`
+  of its raw file (`syncRaw`), so copy-then-flip flips with its copy on the new nodes' disks. Until
+  then (2026-12-02, and every run before) a copy counted as done when its last write returned, with
+  up to a tenth of the machine's memory of it still in the page cache (`vm.dirty_background_ratio`).
+  On Amazon 300M the new owner of the hottest partitions then flipped with about 17 GB to write and
+  wrote it out for 9 minutes while it served: its RERANK took 70-86 ms (2-7 ms on the other nodes)
+  and the cluster answered about 1,000 q/s where its 8 nodes reach 1,350
+  (`results/cloudlab-gpu/2026-12-03/amazon-4to8-1200s`). With the sync the flip comes 28 s later on
+  Wikipedia 4 -> 8 (166 s after the trigger) and 113 s later on Amazon (937 s), the old owners
+  answer at their full rate while the new nodes sync, and the 8 nodes' rate is there at the flip:
+  1,538 and 1,330 q/s, where lazy drains its backlog at 1,563 and 1,298
+  (`results/cloudlab-gpu/2026-12-04/sync-before-flip`, one run each; the runs above are the old
+  rule's).
 - **PQ codes** are stored per node, once per vector, with a cache of codes of partitions that
   moved away (`engine/include/fusion/pq_store.h`). A resident partition references each code
   once; a load takes its distinct vectors' references under the store's lock and does the
@@ -221,9 +232,10 @@ RTIER_ENGINE_BIN=$PWD/engine/build go test -race ./...   # go test directly: e2e
   Its size is a share of the node's memory (`"RawCacheShare"`, `rtier_node --raw-cache-share`);
   none by default since 2026-12-01 (user: the experiments run without it; 5% from 2026-11-28),
   and only `TestReconfigUnderLoad` turns it on, at 5%. A scale-in drains the leaving nodes before it returns (`drainRaw`: each remaining
-  node takes over the vectors only a leaving node holds, `RAW_HELD_BY` then `RAW_PULL`), so they
-  can go offline. No node drops a raw vector it has held. Only bootstrap reads the index's page
-  file, and not on a warmup snapshot (below).
+  node takes over the vectors only a leaving node holds, `RAW_HELD_BY` then `RAW_PULL`, and has them
+  on its SSD before the drain returns, `RAW_SYNC`), so they can go offline. No node drops a raw
+  vector it has held. Only bootstrap reads the index's page file, and not on a warmup snapshot
+  (below).
 - **Warmup snapshots** (`"Type": "warmup"`, `run_local.py`): a run that only deploys the
   initial nodes and moves each one's raw vectors -- its raw file and presence bits (`RAW_SAVE`,
   `rtier-client save-raw`) -- and its PQ codes (`PQ_SAVE`, `rtier-client save-pq`, `pq.codes`)

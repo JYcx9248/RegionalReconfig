@@ -571,6 +571,10 @@ class NodeEngine {
   // (RawStore::SaveBitmap; one fetched and still in memory is not among them), for a node
   // started later with raw_reuse on a copy of both: a warmup snapshot. Returns how many there are.
   virtual uint64_t RawSave() = 0;
+  // Returns once the raw vectors installed before the call are on the SSD (RawStore::Sync): the
+  // end of a stream or a drain, whose installs go through the page cache. One fetched for a
+  // query and still in memory is the writer's, and not waited for.
+  virtual void RawSync() = 0;
   // Saves every PQ code this node holds to path, durably (PQStore::Save), for a node started
   // later with it as pq_file: the rest of a warmup snapshot. Returns how many.
   virtual uint64_t PQSave(const std::string& path) = 0;

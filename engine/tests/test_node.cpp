@@ -3493,6 +3493,15 @@ void TestWire() {
   CHECK(r.status == rtier::kOk && r.body.size() == 8);
   rtier::BodyReader pl2(r.body.data(), r.body.size());
   CHECK(pl2.Get<uint32_t>() == 0 && pl2.Get<uint32_t>() == half);
+  // RAW_SYNC ends a stream: it returns once what the pulls installed is on the device, and
+  // takes no arguments.
+  r = Call(fd2, rtier::kRawSync, empty, 790);
+  CHECK(r.status == rtier::kOk && r.body.empty());
+  rtier::BodyWriter extra_byte;
+  extra_byte.Put<uint8_t>(1);
+  r = Call(fd2, rtier::kRawSync, extra_byte, 791);
+  CHECK(r.status == rtier::kBadRequest);
+  CHECK(fresh->raw_stats(true).present == locs0.size());
   // A vector nobody told this node about cannot be had here.
   const std::vector<uint32_t> locs3 = Named(f, {3}).second;
   uint32_t other = kInvalidId;

@@ -758,11 +758,32 @@ func (a *Agent) handleStageRaw(ctx context.Context, body json.RawMessage) (any, 
 		return nil, fmt.Errorf("listing the raw vectors to fetch: %w", err)
 	}
 	reply, err := p.wait()
+	if err == nil {
+		err = a.syncRaw(ctx)
+	}
 	reply.Seconds = time.Since(start).Seconds()
 	if err != nil {
 		return nil, err
 	}
 	return reply, nil
+}
+
+// syncRaw ends a stream or a drain: it returns once what they brought is on the data node's SSD
+// (RAW_SYNC). Their installs go through the page cache, and when the last write returns the
+// kernel still holds part of the copy in memory -- up to a tenth of the machine's memory by
+// default, about 17 GB on the new owner of Amazon 300M's hottest partitions (c240g5, 192 GB).
+// Flipped then, that node wrote it out for 9 minutes while it served, its re-rankings ten times
+// slower than the other nodes', and the cluster answered a quarter less than its 8 nodes can
+// (results/cloudlab-gpu/2026-12-03/amazon-4to8-1200s). So a copy is done when it is on the new
+// node's disk (2026-12-04; from 2026-12-02 until then: when its last write returned), and a
+// leaving node may go offline when what it alone held is on the others' disks.
+func (a *Agent) syncRaw(ctx context.Context) error {
+	start := time.Now()
+	if err := a.localBulk.RawSync(ctx); err != nil {
+		return fmt.Errorf("syncing the raw vectors: %w", err)
+	}
+	a.reg.Counter("raw.sync_ms").Add(time.Since(start).Milliseconds())
+	return nil
 }
 
 // DrainRaw: before nodes leave (U9), take over the raw vectors that this node's postings say
@@ -822,6 +843,9 @@ func (a *Agent) handleDrainRaw(ctx context.Context, body json.RawMessage) (any, 
 		if left > 0 {
 			return nil, fmt.Errorf("draining node %d: %d raw vectors are still only there", from, left)
 		}
+	}
+	if err := a.syncRaw(ctx); err != nil {
+		return nil, err
 	}
 	reply.Seconds = time.Since(start).Seconds()
 	return reply, nil

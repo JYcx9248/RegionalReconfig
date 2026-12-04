@@ -67,6 +67,7 @@ const (
 	opSegmentPut     uint8 = 0x46
 	opSegmentInstall uint8 = 0x47
 	opFetchExtra     uint8 = 0x49
+	opRawSync        uint8 = 0x4A
 )
 
 // NewestGraph asks NAVIGATE for the newest graph version the node has (a staged patch's, else
@@ -793,6 +794,14 @@ func (c *Client) FetchExtra(ctx context.Context, n, refill uint32, from []uint16
 		w.U16(0)
 	}
 	_, err := c.do(ctx, opFetchExtra, 0, w.B)
+	return err
+}
+
+// RawSync returns once the raw vectors the node installed before the call are on its SSD: a
+// stream's and a drain's installs go through the page cache, so their last write returns with
+// part of the copy -- up to a tenth of the machine's memory -- still to be written.
+func (c *Client) RawSync(ctx context.Context) error {
+	_, err := c.do(ctx, opRawSync, 0, nil)
 	return err
 }
 

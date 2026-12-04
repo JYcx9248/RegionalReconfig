@@ -538,6 +538,10 @@ class NodeEngineImpl : public NodeEngine {
   }
 
   uint64_t RawSave() override { return raw_->SaveBitmap(); }
+  void RawSync() override {
+    OwnRawOnly("RAW_SYNC");
+    raw_->Sync();
+  }
   uint64_t PQSave(const std::string& path) override { return store_->Save(path, codebook_crc_); }
 
   std::vector<uint64_t> RawBitmap() const override {

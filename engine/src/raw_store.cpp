@@ -313,6 +313,10 @@ RawStore::RawStore(const std::string& path, const RawLayout& layout, bool direct
   restored_ = present;
 }
 
+void RawStore::Sync() {
+  FUSION_CHECK(::fdatasync(fd_) == 0, "fdatasync %s: %s", path_.c_str(), std::strerror(errno));
+}
+
 uint64_t RawStore::SaveBitmap() {
   FUSION_CHECK(!anonymous_, "the raw vectors are in an anonymous file (no --raw-file): nothing to save them with");
   // The bits first, then the sync: a bit is set only once its vector's write returned, so the

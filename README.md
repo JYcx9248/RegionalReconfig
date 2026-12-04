@@ -166,6 +166,10 @@ fixed rate, not adapted to foreground latency, and no byte rate for the drain be
 holder's vectors in the order of their locations in the page file, every page in one request, and
 the new node writes adjacent pages together (2026-12-02): pulled in the listing's order, list by
 list, the copy wrote a page at a time and waited on the file system's allocations, not on the SSD.
+A stream or a drain is done when what it brought is on the node's SSD (`RAW_SYNC`, 2026-12-04), so
+copy-then-flip flips with its copy on the new nodes' disks: flipped when the last write returned,
+a new node still wrote the copy's last gigabytes out of its page cache while it served (Amazon
+300M: 9 minutes at three quarters of the 8 nodes' rate).
 
 **The Remote baseline (`"Protocol": "remote"`, 2026-12-01):** Koala's Remote, with our own raw
 store as the remote store. Every raw vector stays in a separate tier of raw-store nodes on machines
