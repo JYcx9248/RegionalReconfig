@@ -338,4 +338,57 @@ std::vector<uint64_t> WritePartitions(const PostingLists& lists,
   return sizes;
 }
 
+std::vector<uint32_t> PagePartitions(const LayoutMap& layout, const std::vector<uint32_t>& primary,
+                                     const std::vector<uint32_t>& list_part) {
+  FUSION_CHECK(primary.size() == layout.size(), "primary lists of %zu vectors, but the layout places %llu",
+               primary.size(), static_cast<unsigned long long>(layout.size()));
+  const uint64_t pages = layout.num_pages;
+  std::vector<uint32_t> part(pages, kInvalidId);
+  std::vector<uint16_t> slot(pages, 0);
+  for (uint64_t v = 0; v < layout.size(); ++v) {
+    const uint32_t p = layout.page_of[v];
+    // An ID that no vector of this index has: a next generation's layout keeps the locations of the
+    // vectors its data version deleted, with no primary list, and leaves unused IDs without a page.
+    if (p == kInvalidId || primary[v] == kInvalidId) continue;
+    FUSION_CHECK(p < pages, "vector %llu is on page %u of %llu", static_cast<unsigned long long>(v), p,
+                 static_cast<unsigned long long>(pages));
+    if (part[p] != kInvalidId && layout.slot_of[v] >= slot[p]) continue;
+    FUSION_CHECK(primary[v] < list_part.size(), "vector %llu has primary list %u of %zu",
+                 static_cast<unsigned long long>(v), primary[v], list_part.size());
+    part[p] = list_part[primary[v]];
+    slot[p] = layout.slot_of[v];
+  }
+  for (uint64_t p = 0; p < pages; ++p)
+    if (part[p] == kInvalidId) part[p] = p ? part[p - 1] : 0;
+  return part;
+}
+
+void WritePagePartitions(const std::string& index_dir, const std::string& dir) {
+  const PartitionManifest man = PartitionManifest::Load(dir);
+  const LayoutMap layout = LayoutMap::Load(JoinPath(index_dir, files::LayoutMap(man.layout)));
+  FUSION_CHECK(layout.num_pages == man.raw.num_pages, "%s was made for a page file of %llu pages, the index's has %llu",
+               dir.c_str(), static_cast<unsigned long long>(man.raw.num_pages),
+               static_cast<unsigned long long>(layout.num_pages));
+  const std::vector<uint32_t> part =
+      PagePartitions(layout, LoadU32Array(JoinPath(index_dir, files::kPrimary)), man.list_part);
+  // Under a temporary name first: a node never reads half of it.
+  const std::string path = JoinPath(dir, partfiles::kPagePart), tmp = path + ".tmp";
+  SaveU32Array(tmp, part);
+  FUSION_CHECK(std::rename(tmp.c_str(), path.c_str()) == 0, "rename %s: %s", tmp.c_str(), std::strerror(errno));
+}
+
+std::vector<uint32_t> LoadPagePartitions(const std::string& dir, const PartitionManifest& man) {
+  const std::string path = JoinPath(dir, partfiles::kPagePart);
+  FUSION_CHECK(FileExists(path),
+               "%s has no %s (the partition of every page, which the remote raw-vector tier is placed by): "
+               "rtier_segment --index DIR --out %s --page-map writes it",
+               dir.c_str(), partfiles::kPagePart, dir.c_str());
+  std::vector<uint32_t> part = LoadU32Array(path);
+  FUSION_CHECK(part.size() == man.raw.num_pages, "%s names %zu pages, the page file has %llu", path.c_str(),
+               part.size(), static_cast<unsigned long long>(man.raw.num_pages));
+  for (uint32_t p : part)
+    FUSION_CHECK(p < man.num_partitions, "%s names partition %u >= %u", path.c_str(), p, man.num_partitions);
+  return part;
+}
+
 }  // namespace fusion

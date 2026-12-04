@@ -321,6 +321,17 @@ class NodeEngineImpl : public NodeEngine {
                  "inserted ones (--max-vectors, --max-pages)");
     raw_ = std::make_unique<RawStore>(o.raw_file, raw_layout, o.direct_io, o.raw_reuse);
     raw_->SetCache(o.raw_remote.empty() ? o.raw_cache_bytes : 0);
+    // A tier of several nodes holds each partition's pages on one of them, and the node routes each
+    // vector there itself, by its page's partition (the tier refuses another node's pages). One node
+    // holds every page: no table then, and none is required. The number of partitions is this
+    // manifest's for good: a Remote node refuses generation switches.
+    if (o.raw_remote.size() > 1) {
+      FUSION_CHECK(man.num_partitions >= o.raw_remote.size(),
+                   "%u partitions cannot cover a raw-vector tier of %zu nodes", man.num_partitions,
+                   o.raw_remote.size());
+      page_part_ = LoadPagePartitions(o.partitions_dir, man);
+      tier_partitions_ = man.num_partitions;
+    }
     // Every device read is counted; with --peer-reads-first, at most --io-depth are at the device
     // at once, peers' first; only --read-iops limits their rate (fusion/read_budget.h).
     FUSION_CHECK(!(o.peer_reads_first && o.own_reads_first), "peers' reads first or the node's own first, not both");
@@ -2064,8 +2075,10 @@ class NodeEngineImpl : public NodeEngine {
   }
 
   // ReadRemote's reads: the raw vectors at locs into vecs, each from the node of the remote tier
-  // that holds its page (fusion/raw_remote.h) -- one request per node, its locations ascending, so
-  // that the node reads its pages in order, all at once -- and none kept.
+  // that holds its page, the one of the page's partition (fusion/raw_remote.h) -- one request per
+  // node, its locations ascending, so that the node reads its pages in order, all at once -- and
+  // none kept. Every location is one a resident segment names, checked against the page file when
+  // it loaded (Install), so its page has an entry in page_part_, made for that page file.
   void ReadVectors(const uint32_t* locs, uint32_t n, uint8_t* vecs, RerankStats* st) {
     const RawLayout& L = raw_->layout();
     const size_t vb = L.vec_bytes;
@@ -2075,7 +2088,7 @@ class NodeEngineImpl : public NodeEngine {
     std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return locs[a] < locs[b]; });
     std::vector<std::vector<uint32_t>> want(nodes), where(nodes);  // by node: locations, and their candidates
     for (uint32_t i : order) {
-      const uint32_t node = RemoteNode(L.page(locs[i]), nodes);
+      const uint32_t node = nodes > 1 ? RemoteNode(page_part_[L.page(locs[i])], nodes, tier_partitions_) : 0;
       want[node].push_back(locs[i]);
       where[node].push_back(i);
     }
@@ -3350,6 +3363,11 @@ class NodeEngineImpl : public NodeEngine {
     std::atomic<uint64_t> calls{0}, vectors{0}, requests{0}, us{0}, failed{0};
   };
   RemoteCounters rc_;
+  // The partition of every page of the page file (page_part.bin), and how many partitions there
+  // are, which place the pages on a remote tier of several nodes (fusion/raw_remote.h); empty and 0
+  // with one node, or none.
+  std::vector<uint32_t> page_part_;
+  uint32_t tier_partitions_ = 0;
   std::vector<std::unique_ptr<Worker>> workers_;
 };
 

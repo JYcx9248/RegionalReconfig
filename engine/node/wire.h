@@ -102,7 +102,7 @@
 //   RAW_GET         u32 n, u32 locs[n]                        -> u32 vec_bytes, u8 vecs[n * vb]
 //                   (from this node's own store: a peer asks the holder, there is no chain. A
 //                   node of the Remote baseline's raw-vector tier, rtier_rawstore, serves it too,
-//                   for the locations on its shard of the pages, fusion/raw_remote.h)
+//                   for the locations on the pages of its partitions, fusion/raw_remote.h)
 //   RAW_PUT         u32 n, u32 vec_bytes, u32 locs[n],        -> u32 installed, u32 skipped
 //                   u8 vecs[n * vec_bytes]
 //   RAW_CHECK       u32 n, u32 locs[n]                        -> u32 m, u32 locs[m] (those not

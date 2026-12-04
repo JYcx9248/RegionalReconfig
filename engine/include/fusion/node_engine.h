@@ -122,7 +122,9 @@ struct NodeOptions {
   // re-ranking needs is read from there, by location, and none is kept on this node, not even in
   // a read cache (raw_cache_bytes does not apply): a bootstrap copies none from the index's page
   // file, which the node never opens, and no posting names a holder. Such a node takes no raw
-  // vectors (streams, drains, inserts). Empty: the node's own raw store.
+  // vectors (streams, drains, inserts). With more than one, the node routes each vector to the one
+  // that holds its page's partition, and so opens the partition directory's page_part.bin
+  // (rtier_segment --page-map). Empty: the node's own raw store.
   std::vector<std::string> raw_remote;
   // Longest posting list a request may gather (0 = the manifest's): inserts make lists longer,
   // and without max_candidates the filter's candidate buffers are sized by it.

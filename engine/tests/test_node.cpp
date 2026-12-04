@@ -350,6 +350,91 @@ std::pair<std::vector<uint32_t>, std::vector<uint32_t>> Named(const Fixture& f,
   return {ids, locs};
 }
 
+// The partition of each page, which places the Remote baseline's tier (fusion/raw_remote.h): the
+// partition of the primary list of the vector in the page's lowest occupied slot.
+void TestPagePartitions() {
+  // 6 pages of 4 slots; lists 0-3 in partitions 2, 0, 1, 3.
+  const std::vector<uint32_t> list_part = {2, 0, 1, 3};
+  LayoutMap layout;
+  layout.vec_bytes = 1024;
+  layout.vectors_per_page = 4;
+  layout.num_pages = 6;
+  std::vector<uint32_t> primary;
+  auto place = [&](uint32_t page, uint16_t slot, uint32_t list) {
+    layout.page_of.push_back(page);
+    layout.slot_of.push_back(slot);
+    primary.push_back(list);
+  };
+  place(2, 0, 3);           // 0: page 2 holds the tail of list 3's bucket in its slots 0-1 ...
+  place(2, 1, 3);           // 1
+  place(1, 3, 0);           // 2: page 1, slot 3, list 0 (partition 2)
+  place(2, 2, 2);           // 3: ... and the tail of list 2's in slots 2-3: list 3's partition, 3
+  place(5, 0, kInvalidId);  // 4: the only vector of page 5, without a primary list: page 5 is empty
+  place(1, 1, 1);           // 5: page 1, slot 1 -- its lowest occupied, a higher ID: partition 0
+  place(kInvalidId, 0, 2);  // 6: an ID without a page
+  place(2, 3, 2);           // 7
+  place(4, 0, kInvalidId);  // 8: page 4's slot 0 holds a vector without a primary list (deleted) ...
+  place(4, 2, 2);           // 9: ... so slot 2 decides: partition 1
+  // Page 0 holds nothing: partition 0. Page 3 holds nothing: page 2's. Page 5: page 4's.
+  const std::vector<uint32_t> want = {0, 0, 3, 3, 1, 1};
+  CHECK(PagePartitions(layout, primary, list_part) == want);
+  std::vector<uint32_t> short_primary(primary.begin(), primary.end() - 1);
+  CHECK(Throws([&] { PagePartitions(layout, short_primary, list_part); }));
+  std::vector<uint32_t> bad_list = primary;
+  bad_list[9] = 4;  // a list list_part does not have
+  CHECK(Throws([&] { PagePartitions(layout, bad_list, list_part); }));
+
+  // On the fixture's index and partitions: written next to the partitions, read back checked.
+  Fixture& f = GetFixture();
+  const PartitionManifest man = PartitionManifest::Load(f.parts);
+  WritePagePartitions(f.index, f.parts);
+  const std::vector<uint32_t> part = LoadPagePartitions(f.parts, man);
+  CHECK(part.size() == man.raw.num_pages && !FileExists(JoinPath(f.parts, std::string(partfiles::kPagePart) + ".tmp")));
+  const LayoutMap fl = LayoutMap::Load(JoinPath(f.index, files::LayoutMap(man.layout)));
+  const std::vector<uint32_t> fp = LoadU32Array(JoinPath(f.index, files::kPrimary));
+  std::vector<uint32_t> lowest(man.raw.num_pages, UINT32_MAX);  // the vector in each page's lowest slot
+  for (uint32_t v = 0; v < fl.size(); ++v) {
+    const uint32_t p = fl.page_of[v];
+    if (lowest[p] == UINT32_MAX || fl.slot_of[v] < fl.slot_of[lowest[p]]) lowest[p] = v;
+  }
+  size_t checked = 0, mixed = 0, wrong = 0;
+  std::vector<std::set<uint32_t>> parts_on(man.raw.num_pages);  // the partitions of a page's vectors' lists
+  for (uint32_t v = 0; v < fl.size(); ++v) parts_on[fl.page_of[v]].insert(man.list_part[fp[v]]);
+  for (uint32_t p = 0; p < man.raw.num_pages; ++p) {
+    if (lowest[p] == UINT32_MAX) {
+      wrong += part[p] != (p ? part[p - 1] : 0);
+      continue;
+    }
+    wrong += part[p] != man.list_part[fp[lowest[p]]];
+    ++checked;
+    mixed += parts_on[p].size() > 1;
+  }
+  CHECK(wrong == 0 && checked > 0);
+  std::printf("    %u pages: %zu with vectors, %zu of them with vectors of several partitions' lists\n",
+              static_cast<unsigned>(man.raw.num_pages), checked, mixed);
+  // A directory without the file: refused, with the command that writes it.
+  const std::string bare = TempDir();
+  for (const char* name : {partfiles::kManifest, partfiles::kListPart}) {
+    const std::vector<uint8_t> bytes = ReadFile(JoinPath(f.parts, name));
+    WriteFile(JoinPath(bare, name), bytes.data(), bytes.size());
+  }
+  bool named = false;
+  try {
+    LoadPagePartitions(bare, man);
+  } catch (const std::exception& e) {
+    named = std::string(e.what()).find("--page-map") != std::string::npos;
+  }
+  CHECK(named);
+  // One that does not fit the page file, or names a partition the manifest lacks: refused.
+  std::vector<uint32_t> bad(part.begin(), part.end() - 1);
+  SaveU32Array(JoinPath(bare, partfiles::kPagePart), bad);
+  CHECK(Throws([&] { LoadPagePartitions(bare, man); }));
+  bad = part;
+  bad[0] = man.num_partitions;
+  SaveU32Array(JoinPath(bare, partfiles::kPagePart), bad);
+  CHECK(Throws([&] { LoadPagePartitions(bare, man); }));
+}
+
 void TestNodePrimitives() {
   Fixture& f = GetFixture();
   auto all = OpenNode(f, {0, 1, 2, 3}, true);
@@ -4487,16 +4572,64 @@ uint64_t JsonNumber(const std::string& json, const std::string& key) {
   return at == std::string::npos ? 0 : std::stoull(json.substr(at + key.size() + 3));
 }
 
+// The Remote baseline's N tier nodes hold the partitions the way N data nodes hold them at
+// deployment (fusion/raw_remote.h): contiguous ranges of IDs, the first P mod N nodes one partition
+// more -- EvenPolicy.Initial's split, here by hand.
+void TestRemoteNodeSplit() {
+  const struct {
+    uint32_t partitions;
+    std::vector<uint32_t> sizes;  // each node's range, in order
+  } cases[] = {
+      {64, {16, 16, 16, 16}}, {64, {32, 32}}, {10, {3, 3, 2, 2}}, {16, {8, 8}},
+      {5, {2, 1, 1, 1}},      {4, {1, 1, 1, 1}}, {64, {64}},
+  };
+  for (const auto& c : cases) {
+    const uint32_t nodes = static_cast<uint32_t>(c.sizes.size());
+    std::vector<uint32_t> want;
+    for (uint32_t n = 0; n < nodes; ++n) want.insert(want.end(), c.sizes[n], n);
+    CHECK(want.size() == c.partitions);
+    bool same = true, ordered = true;
+    for (uint32_t p = 0; p < c.partitions; ++p) {
+      const uint32_t at = RemoteNode(p, nodes, c.partitions);
+      same = same && at == want[p] && at < nodes;
+      ordered = ordered && (p == 0 || at >= RemoteNode(p - 1, nodes, c.partitions));
+    }
+    CHECK(same && ordered);
+    if (!same) std::printf("    %u partitions over %u nodes: another split\n", c.partitions, nodes);
+  }
+}
+
 // The Remote baseline (NodeOptions::raw_remote): nodes that hold no raw vector re-rank from the
-// remote raw-vector tier -- two nodes of it here, in process, each serving the vectors on its shard
-// of the index's page file over TCP (RAW_GET) -- keep none of them, and answer as a node holding
-// the vectors does, bit for bit, whether the engine runs both steps (Rerank) or the server does
-// (RERANK). A partition moves between two such nodes and back with no holder to name.
+// remote raw-vector tier -- two nodes of it here, in process, each serving the vectors on the pages
+// of its partitions (the fixture's 4 as two data nodes hold them at deployment: 0 and 1 on node 0,
+// 2 and 3 on node 1; page_part.bin) over TCP (RAW_GET) -- keep none of them, and answer as a node
+// holding the vectors does, bit for bit, whether the engine runs both steps (Rerank) or the server
+// does (RERANK). A partition moves between two such nodes and back with no holder to name.
 void TestRemoteRawTier() {
   Fixture& f = GetFixture();
   static const PartitionManifest man = PartitionManifest::Load(f.parts);
   const RawLayout& L = man.raw;
   const std::string page_file = JoinPath(f.index, files::LayoutVectors(man.layout));
+  // A data node routes by the pages' partitions to a tier of several nodes: without the table it is
+  // refused at its start. To a tier of one it needs none.
+  std::remove(JoinPath(f.parts, partfiles::kPagePart).c_str());
+  auto open_on = [&](const std::vector<std::string>& tier_addrs) {
+    NodeOptions o;
+    o.index_dir = f.index_nopages;
+    o.partitions_dir = f.parts;
+    o.num_workers = 1;
+    o.max_nprobe = 64;
+    o.max_rerank = 4096;
+    o.direct_io = false;
+    o.raw_remote = tier_addrs;
+    return NodeEngine::Open(o);
+  };
+  CHECK(Throws([&] { open_on({"127.0.0.1:1", "127.0.0.1:2"}); }));
+  CHECK(!Throws([&] { open_on({"127.0.0.1:1"}); }));
+  WritePagePartitions(f.index, f.parts);
+  const std::vector<uint32_t> page_part = LoadPagePartitions(f.parts, man);
+  // The tier's ranges cover its nodes as the data nodes' do: no more nodes than partitions.
+  CHECK(Throws([&] { open_on({"127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3", "127.0.0.1:4", "127.0.0.1:5"}); }));
   std::vector<std::unique_ptr<rtier::RawServer>> tier;
   std::vector<std::string> addrs;
   for (uint32_t i = 0; i < 2; ++i) {
@@ -4505,6 +4638,8 @@ void TestRemoteRawTier() {
     ro.layout = L;
     ro.node = i;
     ro.nodes = 2;
+    ro.page_part = page_part;
+    ro.partitions = man.num_partitions;
     ro.direct = false;
     ro.cache_bytes = 8ull * L.page_size;  // a few pages: most reads reach the file
     tier.push_back(std::make_unique<rtier::RawServer>(ro));
@@ -4669,7 +4804,7 @@ void TestRemoteRawTier() {
   // refuses a location on the other node's pages, or beyond the page file.
   uint32_t mine = UINT32_MAX, mine2 = UINT32_MAX, theirs = UINT32_MAX;  // pages of node 0, and of node 1
   for (uint32_t p = 0; p < L.num_pages; ++p) {
-    if (RemoteNode(p, 2) == 1) {
+    if (RemoteNode(page_part[p], 2, man.num_partitions) == 1) {
       if (theirs == UINT32_MAX) theirs = p;
     } else if (mine == UINT32_MAX) {
       mine = p;
@@ -4687,29 +4822,69 @@ void TestRemoteRawTier() {
     r.body = gw.buf;
     return r;
   };
+  // The bytes at the locations asked, as the page file holds them.
+  auto same_as_file = [&](const rtier::Frame& got, const std::vector<uint32_t>& asked) {
+    if (got.status != rtier::kOk || got.body.size() != 4 + asked.size() * L.vec_bytes) return false;
+    FILE* pf = std::fopen(page_file.c_str(), "rb");
+    if (!pf) return false;
+    bool same = true;
+    for (size_t i = 0; i < asked.size(); ++i) {
+      std::vector<uint8_t> want(L.vec_bytes);
+      std::fseek(pf, static_cast<long>(L.offset(asked[i])), SEEK_SET);
+      same = std::fread(want.data(), 1, want.size(), pf) == want.size() &&
+             std::memcmp(got.body.data() + 4 + i * L.vec_bytes, want.data(), L.vec_bytes) == 0 && same;
+    }
+    std::fclose(pf);
+    return same;
+  };
   const uint32_t vpp = L.vectors_per_page;
   CHECK(tier[0]->Handle(get_req({mine * vpp, theirs * vpp})).status == rtier::kBadRequest);
   CHECK(tier[0]->Handle(get_req({static_cast<uint32_t>(L.locations())})).status == rtier::kBadRequest);
   const std::vector<uint32_t> asked = {mine2 * vpp + 1, mine * vpp + 1, mine * vpp, mine2 * vpp + 1};
-  const rtier::Frame got = tier[0]->Handle(get_req(asked));
-  CHECK(got.status == rtier::kOk && got.body.size() == 4 + asked.size() * L.vec_bytes);
-  FILE* pf = std::fopen(page_file.c_str(), "rb");
-  CHECK(pf != nullptr);
-  if (pf && got.status == rtier::kOk) {
-    for (size_t i = 0; i < asked.size(); ++i) {
-      std::vector<uint8_t> want(L.vec_bytes);
-      std::fseek(pf, static_cast<long>(L.offset(asked[i])), SEEK_SET);
-      CHECK(std::fread(want.data(), 1, want.size(), pf) == want.size());
-      CHECK(std::memcmp(got.body.data() + 4 + i * L.vec_bytes, want.data(), L.vec_bytes) == 0);
-    }
+  CHECK(same_as_file(tier[0]->Handle(get_req(asked)), asked));
+  const std::vector<uint32_t> asked1 = {theirs * vpp + 1, theirs * vpp};
+  CHECK(same_as_file(tier[1]->Handle(get_req(asked1)), asked1));
+  // Every page is on the node of its partition's range, partitions 0 and 1 on node 0, 2 and 3 on
+  // node 1: that node serves it, the other refuses it.
+  CHECK(man.num_partitions == 4);
+  size_t misplaced = 0;
+  uint64_t on[2] = {0, 0};
+  for (uint32_t p = 0; p < L.num_pages; ++p) {
+    const uint32_t at = page_part[p] < 2 ? 0 : 1;
+    ++on[at];
+    misplaced += tier[at]->Handle(get_req({p * vpp})).status != rtier::kOk;
+    misplaced += tier[1 - at]->Handle(get_req({p * vpp})).status != rtier::kBadRequest;
   }
-  if (pf) std::fclose(pf);
+  CHECK(misplaced == 0 && on[0] > 0 && on[1] > 0);
+  // A tier of several nodes is placed by the table and the number of partitions: a node without
+  // either, or with fewer partitions than nodes, is refused at its start. A tier of one holds every
+  // page and needs neither.
+  rtier::RawServerOptions bare;
+  bare.pages = page_file;
+  bare.layout = L;
+  bare.nodes = 2;
+  bare.direct = false;
+  bare.partitions = man.num_partitions;
+  CHECK(Throws([&] { rtier::RawServer s(bare); }));  // no table
+  bare.page_part = page_part;
+  bare.partitions = 0;
+  CHECK(Throws([&] { rtier::RawServer s(bare); }));  // no number of partitions
+  bare.nodes = 5;
+  bare.partitions = man.num_partitions;
+  CHECK(Throws([&] { rtier::RawServer s(bare); }));  // 4 partitions, 5 nodes
+  bare.nodes = 2;
+  CHECK(!Throws([&] { rtier::RawServer s(bare); }));
+  bare.nodes = 1;
+  bare.page_part.clear();
+  bare.partitions = 0;
+  CHECK(!Throws([&] { rtier::RawServer s(bare); }));
 }
 
 int main() {
   const std::vector<std::pair<const char*, std::function<void()>>> tests = {
       {"crc32", TestCrc32},
       {"partition_files", TestPartitionFiles},
+      {"page_partitions", TestPagePartitions},
       {"node_primitives", TestNodePrimitives},
       {"partition_versions", TestPartitionVersions},
       {"inserted_vectors", TestInsertedVectors},
@@ -4741,6 +4916,7 @@ int main() {
       {"fetch_holds_no_worker", TestFetchHoldsNoWorker},
       {"peer_pool_timeouts", TestPeerPoolTimeouts},
       {"fetch_cache_bound", TestFetchCacheBound},
+      {"remote_node_split", TestRemoteNodeSplit},
       {"remote_raw_tier", TestRemoteRawTier},
   };
   int failed = 0;

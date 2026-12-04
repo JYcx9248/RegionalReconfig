@@ -288,7 +288,10 @@ var Open = map[string]Question{
 			"the rescale waits for it); " +
 			"\"copy-then-flip\" streams before the flip, \"stop-and-copy\" while paused; " +
 			"\"remote\" (Koala's Remote, 2026-12-01) moves none: every raw vector stays in a tier " +
-			"of raw-store nodes of its own (rtier_rawstore, sharded by page), from which every " +
+			"of raw-store nodes of its own (rtier_rawstore, its N nodes holding the partitions " +
+			"the way N data nodes hold them at deployment: contiguous ranges, EvenPolicy.Initial's " +
+			"split, " +
+			"2026-12-04; by a hash of the page before), from which every " +
 			"re-ranking reads its candidates' and keeps none (rtier_node --raw-remote). Decided " +
 			"(2026-10-16): the fetch stays on the query path -- taking it off (re-ranking a " +
 			"missing candidate at its holder, fetching in the background) is not a goal -- and " +

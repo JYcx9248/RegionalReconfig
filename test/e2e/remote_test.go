@@ -3,6 +3,7 @@ package e2e
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,10 +14,24 @@ import (
 )
 
 // startStores starts the Remote baseline's raw-vector tier: n rtier_rawstore nodes on the
-// fixture's page file, node i of n serving its shard of the pages. Returns their addresses, in
-// the order the data nodes are given them (rtier_node --raw-remote).
+// fixture's page file, node i of n serving the pages of the i-th of n contiguous ranges of
+// partitions, as n data nodes hold them at deployment. Returns their addresses, in the order the
+// data nodes are given them (rtier_node --raw-remote).
+//
+// A tier of several nodes and its data nodes read the pages' partitions from the partition
+// directory's page_part.bin, which rtier_segment --page-map adds as a run's runner does
+// (run_local.py): written first, it is the end-to-end test of the flag. The fixture's directory is
+// shared between tests, and the file is written under another name and renamed.
 func startStores(t *testing.T, f *fixture, n int) []string {
 	t.Helper()
+	if n > 1 {
+		out, err := exec.Command(filepath.Join(f.bin, "rtier_segment"), "--index", f.index, "--out", f.parts,
+			"--page-map").CombinedOutput()
+		if err != nil {
+			t.Fatalf("rtier_segment --page-map: %v\n%s", err, out)
+		}
+		t.Logf("%s", strings.TrimSpace(string(out)))
+	}
 	var addrs []string
 	for i := 0; i < n; i++ {
 		addr, stop, err := startProc(f, "rtier_rawstore", "--index", f.index, "--partitions", f.parts,
@@ -59,7 +74,7 @@ func indexWithoutPages(t *testing.T, f *fixture) string {
 }
 
 // TestRemoteUnderLoad is the Remote baseline (protocol "remote"): every raw vector stays in a
-// separate tier of raw-store nodes (rtier_rawstore, two here, sharded by page), and every
+// separate tier of raw-store nodes (rtier_rawstore, two here, placed by partition), and every
 // re-ranking reads its candidates' vectors from there, by location, and keeps none. Under load the
 // cluster scales out and back in -- the partitions return to their first owners, whose postings
 // then name themselves, holding nothing -- and every answer equals the single-node oracle's. No raw
@@ -123,8 +138,8 @@ func TestRemoteUnderLoad(t *testing.T) {
 		}
 		vectors += r.Vectors
 	}
-	// Each node of the tier served the vectors on its shard, every page it read for them once per
-	// request, from its cache or the file.
+	// Each node of the tier served the vectors on its partitions' pages, every page it read for them
+	// once per request, from its cache or the file.
 	var served uint64
 	for i, addr := range stores {
 		in, err := nodeclient.New(addr, 1).StoreInfo(cl.ctx)

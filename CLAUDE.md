@@ -130,8 +130,15 @@ RTIER_ENGINE_BIN=$PWD/engine/build go test -race ./...   # go test directly: e2e
   `lazy-stream` also streams the rest in after the flip (`StageRaw`; the rescale waits for it),
   `copy-then-flip` and `stop-and-copy` stream them before the flip (eager), and `remote` (Koala's
   Remote, 2026-12-01) never moves one: they all stay in a tier of raw-store nodes on machines of
-  their own (`rtier_rawstore`, `"RemoteNodes"`, `Hosts.Remote`; page p on node hash(p) mod N,
-  `fusion/raw_remote.h`), served by location (`RAW_GET`) and read as a data node reads its own
+  their own (`rtier_rawstore`, `"RemoteNodes"`, `Hosts.Remote`), whose N nodes hold the partitions
+  the way N data nodes hold them at deployment: contiguous ranges of partition IDs, `EvenPolicy.Initial`'s
+  split (user, 2026-12-04: the baseline differs from the system only in where the raw vectors are;
+  partition IDs follow the partitioner's bisection, so i mod N would spread a hot region over the
+  tier; the Remote runs up to 2026-12-03 used a hash of the page, hash(p) mod N); a page goes
+  with the partition of the primary list of the vector in its lowest occupied slot
+  (`fusion/raw_remote.h`; the table is the partitions' `page_part.bin`, `rtier_segment
+  --page-map`, which the runners add for a tier of more than one node and the tier's nodes and the
+  data nodes read), served by location (`RAW_GET`) and read as a data node reads its own
   (whole pages, O_DIRECT, same queue depth, a read cache only if `RawCacheShare` is set). Its data
   nodes (`rtier_node --raw-remote`) hold none, not even in a read cache (Koala's workers keep nothing
   they read, and the experiments run without caches, 2026-12-01): a re-ranking reads every candidate's

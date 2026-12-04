@@ -56,9 +56,11 @@ Koala its processes start over SSH too, to itself.
 The Remote baseline ("Protocol": "remote", run_local.py's doc) runs its raw-vector tier on the
 hosts of Hosts.Remote, one node each (RemoteNodes, if given, takes the first ones), started over
 SSH before the data nodes, each in WORK_DIR/s<k>. Those hosts get rtier_rawstore, the partitions'
-manifest and the index's page file, which the data nodes' hosts then do without; after the run
-each tier node's stats log comes back here (rawstore-s<k>.jsonl), on this machine's clock, offset
-by the node's own as its READY line gave it.
+manifest and the index's page file, which the data nodes' hosts then do without; with more than
+one tier node, the tier's hosts and every data node's host also get the partition of every page
+(the partitions' page_part.bin, made in step 2), by which the tier is placed and the data nodes
+route. After the run each tier node's stats log comes back here (rawstore-s<k>.jsonl), on this
+machine's clock, offset by the node's own as its READY line gave it.
 
 Every host has this machine's paths: the repository's binaries, the work directory, the index,
 the next generations -- the epoch table names a generation by its directories, and each node
@@ -386,15 +388,20 @@ def check_gpus(hosts: list, visible: dict, tables: dict, ebin: str) -> None:
 # and rtier_node opens them only then.
 NODE_INDEX = ("meta.txt", "pq_codebook.bin")
 NODE_PARTS = ("manifest.txt", "list_part.bin")
+# The partition of every page: only a remote raw-vector tier of several nodes and its data nodes
+# open it (run_local.py, page_map).
+PAGE_MAP = "page_part.bin"
 
 
 def node_files(index: str, parts: str, gens: list, bootstrap: bool, graph: bool, pages: bool = True,
-               pq: bool = True) -> list:
+               pq: bool = True, page_map: bool = False) -> list:
     """(directory, its files) for the nodes of one host. Every node opens the index's meta and PQ
-    codebook and the partitions' manifest. A node of the initial deployment also reads the PQ
-    codes and the page file (its bootstrap; pq, pages: unless every such node of the host starts
-    on a warmup snapshot of its codes, of its raw vectors), its segments and the graph (staged
-    from the build output): all the segments go, since the initial placement is the
+    codebook and the partitions' manifest, and, on a remote raw-vector tier of several nodes
+    (page_map), the partition of every page (page_part.bin), by which it routes each read to the
+    tier -- at its start, a node that joins later too. A node of the initial deployment also
+    reads the PQ codes and the page file (its bootstrap; pq, pages: unless every such node of the
+    host starts on a warmup snapshot of its codes, of its raw vectors), its segments and the graph
+    (staged from the build output): all the segments go, since the initial placement is the
     controller's. A node that joins later gets these from its peers. Of each rebuild's next
     generation (gens: index and
     partition directories), the meta, codebook, PQ codes, graph and manifest: every node in the
@@ -403,6 +410,8 @@ def node_files(index: str, parts: str, gens: list, bootstrap: bool, graph: bool,
     own. graph: rtier_node --graph index, every node loading the graph at startup."""
     man = rl.read_kv(os.path.join(parts, "manifest.txt"))
     idx, seg = list(NODE_INDEX), list(NODE_PARTS)
+    if page_map:
+        seg.append(PAGE_MAP)
     if bootstrap and pq:
         idx.append("pq_codes.bin")
     if bootstrap or graph:
@@ -417,11 +426,13 @@ def node_files(index: str, parts: str, gens: list, bootstrap: bool, graph: bool,
     return out
 
 
-def tier_files(index: str, parts: str) -> list:
+def tier_files(index: str, parts: str, page_map: bool = False) -> list:
     """(directory, its files) for a node of the Remote baseline's raw-vector tier: the page file it
-    serves, and the partitions' manifest, which names it and its geometry."""
+    serves, the partitions' manifest, which names it and its geometry, and, in a tier of several
+    nodes (page_map), the partition of every page, which decides the pages it serves."""
     man = rl.read_kv(os.path.join(parts, "manifest.txt"))
-    return [(index, [f"vectors_{man['layout']}.bin"]), (parts, list(NODE_PARTS))]
+    seg = list(NODE_PARTS) + ([PAGE_MAP] if page_map else [])
+    return [(index, [f"vectors_{man['layout']}.bin"]), (parts, seg)]
 
 
 def sync(hosts: list, initial: int, files: list, index: str, parts: str, gens: list, graph: bool,
@@ -430,7 +441,8 @@ def sync(hosts: list, initial: int, files: list, index: str, parts: str, gens: l
     config.yaml) and what its nodes open (node_files; restored: the initial nodes that start on a
     warmup snapshot, which read no page file; with_pq: those of them that start on its PQ codes
     too, which read none from the index). The hosts of the Remote baseline's tier (stores) get
-    store_files (rtier_rawstore) and tier_files, and its data nodes read no page file. A directory
+    store_files (rtier_rawstore) and tier_files, and its data nodes read no page file; with more
+    than one tier node, every host gets the partitions' page_part.bin too. A directory
     a host already sees at that path -- this machine itself, under any name, or a file system it
     shares -- is left alone: a marker file put in it here shows there (Koala's syncRepo skips the
     local machine by its addresses). rsync copies what changed only, so a host keeps the index
@@ -438,15 +450,17 @@ def sync(hosts: list, initial: int, files: list, index: str, parts: str, gens: l
     bootstrap = set(hosts[:initial])
     pages = set() if stores else {hosts[i - 1] for i in range(1, initial + 1) if i not in restored}
     pq = {hosts[i - 1] for i in range(1, initial + 1) if i not in with_pq}
+    page_map = len(stores) > 1  # one tier node holds every page: no table
     distinct = list(dict.fromkeys(list(hosts) + list(stores)))
 
     def plan_of(h: Host) -> list:
         entries = []
         if h in hosts:
             entries += [(os.path.dirname(f), [os.path.basename(f)]) for f in files] + \
-                node_files(index, parts, gens, h in bootstrap, graph, h in pages, h in pq)
+                node_files(index, parts, gens, h in bootstrap, graph, h in pages, h in pq, page_map)
         if h in stores:
-            entries += [(os.path.dirname(f), [os.path.basename(f)]) for f in store_files] + tier_files(index, parts)
+            entries += [(os.path.dirname(f), [os.path.basename(f)]) for f in store_files] + \
+                tier_files(index, parts, page_map)
         merged = {}  # a host that runs nodes of both kinds gets each file once
         for d, names in entries:
             have = merged.setdefault(d, [])

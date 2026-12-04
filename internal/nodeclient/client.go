@@ -547,8 +547,9 @@ func (c *Client) info(ctx context.Context, body []byte) (*Info, error) {
 }
 
 // StoreInfo is the INFO of a node of the Remote baseline's raw-vector tier (rtier_rawstore): its
-// place in the tier, the page file it serves its shard of, what it served -- vectors, and the pages
-// it read for them, each once per request --, its read cache (in pages) and its device reads.
+// place in the tier, the page file it serves its partitions' pages of, what it served -- vectors,
+// and the pages it read for them, each once per request --, its read cache (in pages) and its
+// device reads.
 type StoreInfo struct {
 	Role           string `json:"role"` // "rawstore"
 	Node           int    `json:"node"`

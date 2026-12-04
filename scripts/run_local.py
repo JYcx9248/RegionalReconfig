@@ -232,16 +232,23 @@ FetchCacheShare's; none without one (since 2026-12-01: the experiments run witho
 
 "Protocol": "remote" with "RemoteNodes": 4 runs the Remote baseline (Koala's Remote). Every raw
 vector stays in a separate tier of 4 raw-store nodes, s1 to s4, started before the data nodes:
-rtier_rawstore on the index's page file, node k serving the vectors on its shard of the pages
-(hash(page) mod 4, fusion/raw_remote.h) by location, read as a data node reads its own -- the I/O
+rtier_rawstore on the index's page file, node k serving by location the vectors on the pages of
+the k-th of 4 contiguous ranges of partitions, read as a data node reads its own -- the I/O
 backend, queue depth and direct reads of NodeArgs, ReadIOPSPerNode, a read cache only with
-RawCacheShare. Every data node reads each re-ranking's vectors from the tier (rtier_node
---raw-remote) and keeps none, not even in a read cache (RawCacheShare does not apply to it): its
-bootstrap reads no page file, and a reconfiguration stages and flips as lazy's but moves none and
-drains nothing. A warmup snapshot gives the data nodes their PQ codes only. Each tier node's stats
-log comes to rawstore-s<k>.jsonl in the results, on the clock of clock.json. No update batch,
-rebuild or warmup run (they give data nodes raw vectors). On a cluster (run_cluster.py), the tier's
-nodes run on the hosts of Hosts.Remote.
+RawCacheShare. The tier holds the partitions as 4 data nodes hold them at deployment (the split of
+the placement policies' Initial: P / 4 each, one more on each of the first P mod 4), so that the
+baseline differs from the system only in where the raw vectors are (user, 2026-12-04; until then,
+and in every Remote run up to 2026-12-03, by a hash of the page): a page goes with the partition
+of the primary list of the vector in its lowest occupied slot (fusion/raw_remote.h). With more than one
+tier node the stages add that table to the partitions, page_part.bin (rtier_segment --page-map),
+unless it is there; the tier's nodes and the data nodes read it. Every data node reads each
+re-ranking's vectors from the tier (rtier_node --raw-remote) and keeps none, not even in a read
+cache (RawCacheShare does not apply to it): its bootstrap reads no page file, and a
+reconfiguration stages and flips as lazy's but moves none and drains nothing. A warmup snapshot
+gives the data nodes their PQ codes only. Each tier node's stats log comes to rawstore-s<k>.jsonl
+in the results, on the clock of clock.json. No update batch, rebuild or warmup run (they give data
+nodes raw vectors). On a cluster (run_cluster.py), the tier's nodes run on the hosts of
+Hosts.Remote.
 
 Placeholders of decided design questions (see `bin/rtier-client design`) fail with "undecided":
   U5  "Strategy": "two-phase", the default, is the decided one (exactly the single-node
@@ -518,8 +525,10 @@ def store_args(cfg: dict, node_args: list) -> list:
 
 
 def store_command(ebin: str, index: str, parts: str, listen: str, node_dir: str, k: int, n: int, args: list) -> list:
-    """Node k of the tier's n (1-based, as s1, s2, ... are named): the index's page file, its shard of
-    the pages (fusion/raw_remote.h), and its stats log."""
+    """Node k of the tier's n (1-based, as s1, s2, ... are named): the index's page file, of which it
+    serves the pages of the k-th of n contiguous ranges of partitions (fusion/raw_remote.h; with n
+    above 1 it reads the pages' partitions from the partition directory's page_part.bin, page_map),
+    and its stats log."""
     return [f"{ebin}/rtier_rawstore", "--index", index, "--partitions", parts, "--node", str(k - 1),
             "--nodes", str(n), "--listen", listen, "--stats-file", os.path.join(node_dir, "stats.jsonl")] + args
 
@@ -1199,6 +1208,20 @@ def segment(index: str, assignment: str, parts: str, ebin: str) -> None:
         shutil.rmtree(parts)
     run([f"{ebin}/rtier_segment", "--index", index, "--assign", assignment, "--out", parts])
     json.dump(want, open(rec_path, "w"), indent=2)
+
+
+def page_map(index: str, parts: str, ebin: str) -> None:
+    """Stage 2c, the Remote baseline's with a tier of several nodes: the partition of every page of
+    the page file (page_part.bin, rtier_segment --page-map), which places the tier -- each node a
+    range of partitions, as data nodes at deployment (fusion/raw_remote.h) -- and by which its data
+    nodes route. Made if the partition directory has none: segment() removes the whole directory
+    when it makes the partitions again, so the file never outlives the partitions it was made of.
+    Not part of the partitions' stage record nor of a warmup snapshot's key: no other run reads
+    it."""
+    if os.path.exists(os.path.join(parts, "page_part.bin")):
+        return
+    log(f"partitions {parts}: no page_part.bin, which the remote raw-vector tier is placed by: made")
+    run([f"{ebin}/rtier_segment", "--index", index, "--out", parts, "--page-map"])
 
 
 # The engine's binaries a run uses (its build directory holds CMake's files and the tests too).
@@ -1904,7 +1927,8 @@ def index_and_parts(cfg: dict) -> tuple:
 
 def stages(cfg: dict) -> tuple:
     """Steps 1-2, on this machine wherever the nodes run: the index, the ground truth and the
-    partitions, made unless they are there. Returns the index, ground truth and partition paths."""
+    partitions (with a remote raw-vector tier of several nodes, the partition of every page too),
+    made unless they are there. Returns the index, ground truth and partition paths."""
     work, ebin, _ = paths_of(cfg)
     os.makedirs(work, exist_ok=True)
     # 1. index and ground truth
@@ -1914,8 +1938,11 @@ def stages(cfg: dict) -> tuple:
     if gt and cfg.get("Type") != "warmup":  # a warmup sends no query
         ground_truth(cfg, gt, ebin)
 
-    # 2. partitions: the assignment (U2), then the segments
+    # 2. partitions: the assignment (U2), then the segments; for a remote tier of several nodes, the
+    # partition of every page, which places it
     segment(index, make_assignment(cfg, index, work), parts, ebin)
+    if remote_tier(cfg) > 1:
+        page_map(index, parts, ebin)
     return index, gt, parts
 
 

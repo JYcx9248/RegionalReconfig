@@ -1,7 +1,7 @@
 // A node of the Remote baseline's raw-vector tier (rtier_rawstore, protocol "remote"): it serves
-// raw vectors by location (RAW_GET, as a holder serves a lazy fetch) -- those on its shard of the
-// pages (fusion/raw_remote.h) -- to the data nodes' re-rankings. Only the vectors asked for cross
-// the network.
+// raw vectors by location (RAW_GET, as a holder serves a lazy fetch) -- those on the pages of its
+// partitions (fusion/raw_remote.h) -- to the data nodes' re-rankings. Only the vectors asked for
+// cross the network.
 //
 // It reads them as a data node reads its own for re-ranking: whole pages, each distinct page of a
 // request once, with O_DIRECT (fusion/page_reader.h) at the same queue depth, counted, and with a
@@ -9,8 +9,8 @@
 // is given one, as a data node is (fusion/raw_cache.h; none by default). So a re-ranking costs the
 // same device reads wherever its raw vectors are -- on the data node (lazy, copy-then-flip) or
 // here -- and the two differ in where those reads happen. Direct reads, not the buffered ones a holder serves its
-// peers with: the operating system's page cache would come to hold the node's whole shard, a
-// cache with no bound. It holds no posting list, PQ code or graph, and takes no write: the
+// peers with: the operating system's page cache would come to hold every page of the node's
+// partitions, a cache with no bound. It holds no posting list, PQ code or graph, and takes no write: the
 // dataset is static (protocol "remote" refuses update batches and rebuilds).
 //
 // One thread per connection, as the data node's server, each with a page reader of its own (a
@@ -40,6 +40,11 @@ struct RawServerOptions {
   std::string pages;             // the page file: the index's vectors_<layout>.bin, or a copy holding this node's pages
   fusion::RawLayout layout;      // its geometry, the one the data nodes' locations refer to: the index's pages
   uint32_t node = 0, nodes = 1;  // this node's place in the tier (fusion/raw_remote.h)
+  // The partition of every page (the partition directory's page_part.bin) and how many partitions
+  // there are (its manifest's), which place the pages on the tier's nodes: needed with nodes > 1,
+  // where they decide which locations this node serves.
+  std::vector<uint32_t> page_part;
+  uint32_t partitions = 0;
   fusion::IoBackend io = fusion::IoBackend::kAuto;
   uint32_t io_depth = 64;
   bool direct = true;            // O_DIRECT, as a data node's re-ranking reads
@@ -71,7 +76,7 @@ class RawServer {
   struct Conn;  // a connection's page reader and buffers
   std::unique_ptr<Conn> NewConn() const;
   Frame HandleOn(const Frame& req, Conn* c);
-  // RAW_GET: the vectors at locs (on this node's shard) into out, vec_bytes each; returns the
+  // RAW_GET: the vectors at locs (on this node's pages) into out, vec_bytes each; returns the
   // pages it read.
   uint64_t ReadVectors(const std::vector<uint32_t>& locs, uint8_t* out, Conn* c);
   void AcceptLoop(int listen_fd);

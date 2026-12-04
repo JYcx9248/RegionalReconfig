@@ -9,6 +9,8 @@
 //                     geometry of the page file the locations refer to (layout, page_size,
 //                     vec_bytes, vectors_per_page, num_pages)
 //   list_part.bin     uint32 partition of every list (SaveU32Array format)
+//   page_part.bin     optional: uint32 partition of every page of the page file (PagePartitions
+//                     below; rtier_segment --page-map adds it, for the Remote baseline's tier)
 //   part-00000.seg    posting lists of partition 0, ...  (format below)
 //
 // Segment file (little endian):
@@ -49,6 +51,7 @@ namespace fusion {
 namespace partfiles {
 constexpr const char* kManifest = "manifest.txt";
 constexpr const char* kListPart = "list_part.bin";
+constexpr const char* kPagePart = "page_part.bin";
 std::string SegmentName(uint32_t partition);  // "part-00042.seg"
 }  // namespace partfiles
 
@@ -139,6 +142,22 @@ std::vector<uint64_t> WritePartitions(const PostingLists& lists,
                                       const std::vector<uint32_t>& list_part,
                                       uint32_t num_partitions, const std::string& out_dir,
                                       const LayoutMap& layout, const std::string& layout_name);
+
+// The partition of every page of the page file. A raw vector is stored once, at its location, while
+// the postings of several lists -- of several partitions -- name it; the one partition its page
+// belongs to is that of the vector's primary list, the list whose bucket the layout put there
+// (`primary`: the index's primary.bin). A page that the tails of several buckets share goes with
+// the vector in its lowest slot, and a page that holds none with the page before it. This is what
+// the Remote baseline's raw-vector tier places (fusion/raw_remote.h): whole partitions, the unit
+// the data nodes own and move, never a finer one.
+std::vector<uint32_t> PagePartitions(const LayoutMap& layout, const std::vector<uint32_t>& primary,
+                                     const std::vector<uint32_t>& list_part);
+// Computes them for the partition directory `dir` of the index in `index_dir` and writes
+// page_part.bin there (rtier_segment --page-map). Only a Remote tier of several nodes and its
+// data nodes read the file, so a directory has none until such a run needs it.
+void WritePagePartitions(const std::string& index_dir, const std::string& dir);
+// Reads page_part.bin of `dir`, checked against its manifest: one partition per page.
+std::vector<uint32_t> LoadPagePartitions(const std::string& dir, const PartitionManifest& man);
 
 uint32_t Crc32(const void* data, size_t bytes, uint32_t crc = 0);
 

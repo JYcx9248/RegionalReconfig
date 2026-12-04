@@ -174,11 +174,22 @@ a new node still wrote the copy's last gigabytes out of its page cache while it 
 **The Remote baseline (`"Protocol": "remote"`, 2026-12-01):** Koala's Remote, with our own raw
 store as the remote store. Every raw vector stays in a separate tier of raw-store nodes on machines
 of their own (`rtier_rawstore`; `"RemoteNodes": N`, on a cluster `Hosts.Remote`), which serve raw
-vectors by location (`RAW_GET`, as a holder serves a lazy fetch). Node I of N holds the vectors on
-the pages p with hash(p) mod N = I (`fusion/raw_remote.h`). The data nodes route each vector to
-its node themselves, as Koala's workers route each key to a server of their remote store: no entry
-point, and the hot partitions' pages spread over the whole tier, which the data nodes' partitions
-never are. A tier node reads as a data node reads for re-ranking: whole pages, each once per
+vectors by location (`RAW_GET`, as a holder serves a lazy fetch). The tier's N nodes hold the
+partitions as N data nodes hold them at deployment: contiguous ranges of partition IDs, P / N
+each and one more on each of the first P mod N nodes, the split of `EvenPolicy.Initial` (user,
+2026-12-04: the baseline differs from the system in one thing only, where the raw vectors are).
+Partition IDs follow the partitioner's bisection, so a hot region is a run of IDs, which the data
+nodes' ranges keep on one node; partition i on node i mod N would spread it over the whole tier,
+a placement the data nodes do not have. A raw vector is stored once, so it goes with the
+partition of its primary list (the list whose bucket holds it in the page file), and a page,
+which a store reads whole, with the vector in its lowest occupied slot; a page with none goes with
+the page before it (`fusion/raw_remote.h`, `PagePartitions` in `fusion/partition.h`). The table is
+a file of the partition directory, `page_part.bin`, which `rtier_segment --page-map` writes; the
+runners add it for a tier of more than one node, and the tier's nodes and the data nodes read it.
+The Remote runs up to 2026-12-03 placed the pages by a hash of the page instead (hash(p) mod N),
+which spread every partition's pages over the whole tier. The data nodes route each vector to its
+node themselves, as Koala's workers route each key to a server of their remote store: no entry
+point, no extra hop. A tier node reads as a data node reads for re-ranking: whole pages, each once per
 request, O_DIRECT (not the page cache), at the same queue depth, counted -- behind a read cache only
 if the experiment sets `RawCacheShare`, as a data node's. A data node runs with `rtier_node
 --raw-remote` and holds no raw vector, not even in a read cache (Koala's workers keep nothing they

@@ -32,6 +32,14 @@ struct RawServer::Conn {
 RawServer::RawServer(const RawServerOptions& o) : opts_(o) {
   const fusion::RawLayout& L = o.layout;
   FUSION_CHECK(o.nodes >= 1 && o.node < o.nodes, "node %u of a tier of %u nodes", o.node, o.nodes);
+  FUSION_CHECK(o.nodes == 1 || o.page_part.size() == L.num_pages,
+               "a tier of %u nodes is placed by partition: the partition of each of the %llu pages, not %zu",
+               o.nodes, static_cast<unsigned long long>(L.num_pages), o.page_part.size());
+  // As data nodes at deployment, each node of the tier holds a range of at least one partition.
+  FUSION_CHECK(o.nodes == 1 || o.partitions >= o.nodes, "%u partitions cannot cover a tier of %u nodes",
+               o.partitions, o.nodes);
+  for (uint32_t p : o.page_part)
+    FUSION_CHECK(p < o.partitions, "a page of partition %u, of %u partitions", p, o.partitions);
   FUSION_CHECK(L.page_size > 0 && L.page_size % 512 == 0 && L.vec_bytes > 0 && L.vectors_per_page > 0 &&
                    static_cast<uint64_t>(L.vec_bytes) * L.vectors_per_page <= L.page_size,
                "page geometry: %u-byte pages of %u %u-byte vectors", L.page_size, L.vectors_per_page, L.vec_bytes);
@@ -213,18 +221,22 @@ Frame RawServer::HandleOn(const Frame& req, Conn* c) {
         if (r.remaining() != static_cast<size_t>(n) * 4) throw std::invalid_argument("RAW_GET: locations do not match n");
         std::vector<uint32_t> locs(n);
         if (n) std::memcpy(locs.data(), r.Bytes(static_cast<size_t>(n) * 4), static_cast<size_t>(n) * 4);
-        // A location on another node's page means a data node routes with another tier: refused,
-        // so that no node reads, or caches, what it does not hold.
+        // A location on another node's page means a data node routes with another tier, or by
+        // another table of the pages' partitions: refused, so that no node reads, or caches, what it
+        // does not hold.
         const uint64_t total = L.locations();
         for (uint32_t loc : locs) {
           if (loc >= total)
             throw std::invalid_argument(fusion::StrFormat("raw-vector location %u out of range (%llu locations)", loc,
                                                           static_cast<unsigned long long>(total)));
-          const uint32_t node = fusion::RemoteNode(L.page(loc), opts_.nodes);
+          if (opts_.nodes == 1) continue;
+          const uint32_t page = L.page(loc), part = opts_.page_part[page];
+          const uint32_t node = fusion::RemoteNode(part, opts_.nodes, opts_.partitions);
           if (node != opts_.node)
             throw std::invalid_argument(fusion::StrFormat(
-                "raw-vector location %u is on page %u, node %u's of the tier of %u, not this one's (%u)", loc,
-                L.page(loc), node, opts_.nodes, opts_.node));
+                "raw-vector location %u is on page %u, of partition %u, node %u's of the tier of %u, not this "
+                "one's (%u)",
+                loc, page, part, node, opts_.nodes, opts_.node));
         }
         w.buf.resize(4 + static_cast<size_t>(n) * vb);
         std::memcpy(w.buf.data(), &vb, 4);

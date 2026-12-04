@@ -1,7 +1,8 @@
 // rtier_rawstore: a node of the Remote baseline's raw-vector tier (protocol "remote";
-// engine/node/raw_server.h). It serves the raw vectors on its shard of the index's page file
-// (fusion/raw_remote.h) to the data nodes' re-rankings, by location (RAW_GET), read as a data node
-// reads its own.
+// engine/node/raw_server.h). It serves the raw vectors on the pages of its partitions of the index's
+// page file (fusion/raw_remote.h) to the data nodes' re-rankings, by location (RAW_GET), read as a
+// data node reads its own. In a tier of several nodes it reads the pages' partitions from the
+// partition directory's page_part.bin (rtier_segment --page-map).
 //
 // Prints "READY tcp=<port> t=<CLOCK_MONOTONIC seconds>" on stdout once it accepts connections: the
 // port for the data nodes (rtier_node --raw-remote), the time for a runner on another machine to
@@ -19,6 +20,7 @@
 #include "../node/raw_server.h"
 #include "cli.h"
 #include "fusion/partition.h"
+#include "fusion/raw_remote.h"
 
 using namespace fusion;
 
@@ -27,12 +29,15 @@ static void Usage() {
 
   --index DIR            index built by fusion_build: its page file (vectors_<layout>.bin) is served
   --partitions DIR       partition directory written by rtier_segment: the page layout and geometry
-                         the data nodes' locations refer to
+                         the data nodes' locations refer to, and, with --nodes above 1, the
+                         partition of every page (page_part.bin, rtier_segment --page-map)
   --pages FILE           serve this page file instead: a copy laid out as the index's that holds at
                          least this node's pages at their offsets
   --node I, --nodes N    this node's place in a tier of N (default 0 of 1): it serves the raw
-                         vectors on the pages p with hash(p) mod N = I, each page read once per
-                         request, and refuses the others (fusion/raw_remote.h)
+                         vectors on the pages of the I-th of N contiguous ranges of partitions, as N
+                         data nodes hold them at deployment (P / N partitions each, one more on each
+                         of the first P mod N), each page read once per request, and refuses the
+                         others (fusion/raw_remote.h)
   --listen HOST:PORT     TCP address (default 127.0.0.1:0 = pick a free port)
   --io B                 auto | uring | aio | pread (default auto)
   --io-depth D           each connection's reader's queue depth (default 64), as rtier_node's
@@ -69,12 +74,28 @@ int main(int argc, char** argv) {
       return a.Flag("help") ? 0 : 2;
     }
     const std::string index = a.Required("index");
-    const PartitionManifest man = PartitionManifest::Load(a.Required("partitions"));
+    const std::string parts = a.Required("partitions");
+    const PartitionManifest man = PartitionManifest::Load(parts);
     rtier::RawServerOptions o;
     o.pages = a.Str("pages", JoinPath(index, files::LayoutVectors(man.layout)));
     o.layout = man.raw;
     o.node = static_cast<uint32_t>(a.U64("node", 0));
     o.nodes = static_cast<uint32_t>(a.U64("nodes", 1));
+    o.partitions = man.num_partitions;
+    // What this node holds, so that a run's log shows the placement: a range of partitions, and
+    // their pages. One node holds every page: it needs no table, and a directory made without one
+    // serves it.
+    uint64_t my_pages = o.layout.num_pages;
+    uint32_t first = 0, last = man.num_partitions;  // [first, last)
+    if (o.nodes > 1) {
+      FUSION_CHECK(man.num_partitions >= o.nodes, "%u partitions cannot cover a tier of %u nodes",
+                   man.num_partitions, o.nodes);
+      o.page_part = LoadPagePartitions(parts, man);
+      auto mine = [&](uint32_t p) { return RemoteNode(p, o.nodes, man.num_partitions) == o.node; };
+      my_pages = static_cast<uint64_t>(std::count_if(o.page_part.begin(), o.page_part.end(), mine));
+      while (first < man.num_partitions && !mine(first)) ++first;
+      for (last = first; last < man.num_partitions && mine(last);) ++last;
+    }
     o.io = ParseIoBackend(a.Str("io", "auto"));
     o.io_depth = static_cast<uint32_t>(a.U64("io-depth", 64));
     o.direct = !a.Flag("no-direct");
@@ -100,13 +121,15 @@ int main(int argc, char** argv) {
     pthread_sigmask(SIG_BLOCK, &sigs, nullptr);
 
     rtier::RawServer server(o);
+    std::vector<uint32_t>().swap(o.page_part);  // the server keeps its own: 4 bytes a page
     const size_t colon = listen.rfind(':');
     FUSION_CHECK(colon != std::string::npos, "--listen wants HOST:PORT");
     const int port = server.ListenTcp(listen.substr(0, colon), std::stoi(listen.substr(colon + 1)));
     std::fprintf(stderr, "node %u of a raw-vector tier of %u: %s, %llu pages of %u bytes, %u-byte vectors, read "
-                 "cache %.2f GB\n",
+                 "cache %.2f GB; it holds partitions %u-%u of the %u, %llu of the pages\n",
                  o.node, o.nodes, o.pages.c_str(), static_cast<unsigned long long>(o.layout.num_pages),
-                 o.layout.page_size, o.layout.vec_bytes, o.cache_bytes / 1e9);
+                 o.layout.page_size, o.layout.vec_bytes, o.cache_bytes / 1e9, first, last - 1, man.num_partitions,
+                 static_cast<unsigned long long>(my_pages));
 
     std::thread stopper([&] {
       int sig = 0;
