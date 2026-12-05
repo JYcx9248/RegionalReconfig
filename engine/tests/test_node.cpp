@@ -2328,6 +2328,8 @@ bool SameRerank(const Fixture& f, uint32_t qi, NodeEngine* at, NodeEngine* ref,
   const uint32_t nm = static_cast<uint32_t>(mine.size());
   const uint32_t na = at->Rerank(0, q, cand.data(), nc, 10, mine.data(), nullptr, nm, ia.data(), da.data(), &ra);
   const uint32_t nb = ref->Rerank(0, q, cand.data(), nc, 10, mine.data(), nullptr, nm, ib.data(), db.data(), &rb);
+  // Every candidate on the node's disk in one call, its pages in location order (fusion/rerank.h).
+  CHECK(ra.batches <= 1 && rb.batches <= 1);
   return na == nb && ia == ib && da == db;
 }
 

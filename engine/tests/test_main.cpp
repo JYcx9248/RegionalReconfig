@@ -313,6 +313,45 @@ void TestRerank() {
   HeuristicRerank<float>(q.data(), d, sorted.data(), n, layout, reader.get(), &scratch, p, ids, dists, &st4);
   CHECK(st4.batches == 2);
   for (int i = 0; i < 10; ++i) CHECK(ids[i] == truth[i].second);
+
+  // The pages go to the reader in location order, each page once per call, whatever the
+  // candidates' order (fusion/rerank.h), and the answer does not change: a reader that records
+  // what it is asked for, on candidates in a shuffled order.
+  struct Recorder : PageReader {
+    PageReader* inner;
+    std::vector<std::vector<uint32_t>> calls;
+    explicit Recorder(PageReader* r) : inner(r) {}
+    void Read(const uint32_t* pages, uint8_t* const* bufs, uint32_t count) override {
+      calls.emplace_back(pages, pages + count);
+      inner->Read(pages, bufs, count);
+    }
+    IoBackend backend() const override { return inner->backend(); }
+  } rec(reader.get());
+  std::vector<uint32_t> shuffled = cand;
+  std::shuffle(shuffled.begin(), shuffled.end(), std::mt19937(7));
+  std::vector<uint32_t> first;  // the pages in the order the candidates name them first
+  for (uint32_t c : shuffled)
+    if (std::find(first.begin(), first.end(), layout.page_of[c]) == first.end()) first.push_back(layout.page_of[c]);
+  CHECK(!std::is_sorted(first.begin(), first.end()));  // so that the check below means something
+  auto ascending = [](const std::vector<uint32_t>& v) {
+    for (size_t i = 1; i < v.size(); ++i)
+      if (v[i - 1] >= v[i]) return false;
+    return true;
+  };
+  p.heuristic = false;
+  p.batch = n;  // one mini-batch, as a data node's RERANK reads its candidates
+  RerankStats st5;
+  HeuristicRerank<float>(q.data(), d, shuffled.data(), n, layout, &rec, &scratch, p, ids, dists, &st5);
+  CHECK(rec.calls.size() == 1 && st5.batches == 1 && st5.pages_read == layout.num_pages);
+  CHECK(rec.calls.size() == 1 && ascending(rec.calls[0]));
+  for (int i = 0; i < 10; ++i) CHECK(ids[i] == truth[i].second);
+  p.batch = 10;  // mini-batches: each one's pages ascending, the answer the same
+  rec.calls.clear();
+  RerankStats st6;
+  HeuristicRerank<float>(q.data(), d, shuffled.data(), n, layout, &rec, &scratch, p, ids, dists, &st6);
+  CHECK(st6.batches == n / 10 + 1 && !rec.calls.empty());
+  for (const auto& c : rec.calls) CHECK(ascending(c));
+  for (int i = 0; i < 10; ++i) CHECK(ids[i] == truth[i].second);
 }
 
 // Gaussian-mixture data: realistic enough for clustering to matter.

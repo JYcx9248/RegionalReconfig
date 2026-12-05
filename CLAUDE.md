@@ -224,7 +224,15 @@ RTIER_ENGINE_BIN=$PWD/engine/build go test -race ./...   # go test directly: e2e
   until no posting names it -- then the migration returns and the source is offline
   (`migrate_seconds`). `scripts/analysis/migration_figure.py` draws E6 as Koala's Fig. 12. A RERANK fetches before it takes an engine worker, and holds a
   connection slot of its own at the aggregator (`nodeclient`): FILTERs wait behind it in
-  neither place.
+  neither place. It reads every candidate on its node's disk in one call, the pages in location
+  order (`fusion/rerank.h`, 2026-12-05; before, in waves of `--io-depth` candidates in PQ order):
+  adjacent pages submitted in order merge into one device read. At saturation a data node's device
+  reads carried 1.08 pages each in PQ order, the Remote store's sorted ones 1.27 (68K pages/s against
+  63-65K; fio's random 4 KB ceiling is 62-64K reads/s on every c240g5, where an SSD at its limit shows
+  85-86% busy, never 100%; `results/cloudlab-gpu/2026-12-05`). In location order a data node's
+  carry 1.23-1.33 and its busiest node serves 66-68K pages/s, as the store does: 2 nodes answer 624
+  q/s instead of 568-581 on Wikipedia's worst case and 637 instead of 600 on its queries, every
+  answer the same (`results/cloudlab-gpu/2026-12-05/sorted-reads`).
   Concurrent misses of one vector wait for one fetch, and a stream's or a drain's pull
   (`RAW_PULL`) shares it with the queries both ways (`Claims`; not the stream through the agents). Fetched vectors are re-ranked from memory
   (fetch cache) until a background writer installs them with whole-page `O_DIRECT` writes

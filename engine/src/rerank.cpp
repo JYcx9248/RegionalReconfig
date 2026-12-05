@@ -19,6 +19,7 @@ RerankScratch::RerankScratch(uint32_t max_candidates, uint32_t page_size)
   mask_ = tsize - 1;
   req_pages.reserve(capacity_);
   req_bufs.reserve(capacity_);
+  req_sorted.reserve(capacity_);
 }
 
 void RerankScratch::NewQuery() {
@@ -94,6 +95,18 @@ uint32_t RerankImpl(const T* query, uint32_t dim, const uint32_t* cand, uint32_t
         s->req_bufs.push_back(s->Buffer(b));
       }
       s->cand_buf[j - i] = b;
+    }
+    // In location order (see the header): each page still lands in the buffer planned for it,
+    // so only the device's work changes.
+    if (s->req_pages.size() > 1) {
+      s->req_sorted.clear();
+      for (size_t r = 0; r < s->req_pages.size(); ++r) s->req_sorted.emplace_back(s->req_pages[r], s->req_bufs[r]);
+      std::sort(s->req_sorted.begin(), s->req_sorted.end(),
+                [](const auto& a, const auto& b) { return a.first < b.first; });
+      for (size_t r = 0; r < s->req_sorted.size(); ++r) {
+        s->req_pages[r] = s->req_sorted[r].first;
+        s->req_bufs[r] = s->req_sorted[r].second;
+      }
     }
     Timer io_timer;
     if (!s->req_pages.empty())

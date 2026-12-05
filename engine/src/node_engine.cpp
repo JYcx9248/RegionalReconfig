@@ -1819,7 +1819,11 @@ class NodeEngineImpl : public NodeEngine {
     RerankParams rp;
     rp.k = k;
     rp.heuristic = false;  // fixed n: every given candidate is re-ranked
-    rp.batch = std::max<uint32_t>(std::min<uint32_t>(n, opts_.io_depth), 1);
+    // So all of them in one mini-batch: one call reads every page in location order, as the Remote
+    // baseline's store reads a request (fusion/rerank.h), where waves of io_depth candidates in PQ
+    // order kept apart pages that one read could bring. The reader still keeps at most io_depth in
+    // flight.
+    rp.batch = std::max<uint32_t>(n, 1);
     *st = RerankStats();
     uint32_t* locs = w.locs.data();
     LocateCandidates(ids, n, nlists, locs);

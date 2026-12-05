@@ -10,9 +10,16 @@
 // Reading a mini-batch's raw vectors:
 //   * intra-mini-batch dedup: vectors on the same SSD page cost one read;
 //   * inter-mini-batch dedup: pages read by earlier mini-batches of the same query are kept in
-//     a per-query DRAM buffer and not read again.
+//     a per-query DRAM buffer and not read again;
+//   * the pages go to the reader in location order (rtier, 2026-12-05): adjacent pages submitted
+//     one after another are merged into one device read, so the same SSD serves more pages a
+//     second. In candidate order a data node's reads at saturation carried 1.08 pages each; the
+//     Remote baseline's store, which reads each request sorted, 1.27, and served 68K pages/s where
+//     the data node served 63-65K (CloudLab c240g5, Wikipedia; fio's random 4 KB ceiling there is
+//     62-64K reads/s on every host).
 #pragma once
 
+#include <utility>
 #include <vector>
 
 #include "fusion/common.h"
@@ -58,6 +65,7 @@ class RerankScratch {
   // Working vectors reused across queries.
   std::vector<uint32_t> req_pages;
   std::vector<uint8_t*> req_bufs;
+  std::vector<std::pair<uint32_t, uint8_t*>> req_sorted;  // (page, buffer), sorted by page
   std::vector<uint32_t> cand_buf;
   std::vector<std::pair<float, uint32_t>> heap;
   std::vector<uint32_t> prev;
